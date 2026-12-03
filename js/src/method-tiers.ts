@@ -101,6 +101,11 @@ export const STABLE_METHODS: readonly string[] = Object.freeze([
   'list-profiles',
   // Agent ⇔ RPC parity: run one tool for a session through execute_tool (hooks apply)
   'invoke-tool',
+  'jelly-attach-thread',
+  'jelly-detach-thread',
+  // Read-only roster of every conversation on the machine + the unified "waiting on you" queue
+  'session-roster',
+  'waiting-queue',
 ]);
 
 /**
@@ -146,8 +151,6 @@ const INTERNAL_METHODS: ReadonlySet<string> = new Set([
   'plugin-server-config',
   'get-host-plugin-page',
   'plugin-rpc',
-  'start-plugin-page-bridge',
-  'stop-plugin-page-bridge',
   'desktop-update-start',
   'set-project-permission-mode',
   'get-project-permission-mode',

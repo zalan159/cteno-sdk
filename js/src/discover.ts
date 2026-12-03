@@ -35,6 +35,46 @@ export interface OwnerEndpoint {
   kind: 'dev' | 'release';
 }
 
+/**
+ * Windows pipe name of a host root. Mirrors the daemon's
+ * `host_root_pipe_name`: FNV-1a 64 over the root normalised the way Windows
+ * compares paths (`\` separators, no trailing separator, ASCII lower case).
+ * Pipes share one machine-wide namespace, so the host root has to be in the
+ * name exactly as a Unix socket lives inside it.
+ */
+export function hostRootPipeName(root: string, envTag = ''): string {
+  let normalised = root.replace(/\//g, '\\');
+  while (normalised.endsWith('\\')) normalised = normalised.slice(0, -1);
+  normalised = normalised.replace(/[A-Z]/g, c => c.toLowerCase());
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of Buffer.from(normalised, 'utf8')) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  const hex = hash.toString(16).padStart(16, '0');
+  return envTag ? `\\\\.\\pipe\\cteno-host-${hex}-${envTag}` : `\\\\.\\pipe\\cteno-host-${hex}`;
+}
+
+/** Tags a desktop/headless daemon binds: dev, headless `host`, release. */
+const WINDOWS_TAGS: Array<[string, OwnerEndpoint['kind']]> = [['dev', 'dev'], ['host', 'release'], ['', 'release']];
+
+function windowsEndpoints(explicit: string | undefined): OwnerEndpoint[] {
+  // Pipes are not files, but the host root is a real directory (it holds
+  // host.lock / host.state.json), so the roots can be scanned like on Unix.
+  const roots: string[] = [];
+  if (explicit) {
+    roots.push(explicit);
+  } else {
+    for (const parent of appDataParents()) {
+      let entries: string[];
+      try { entries = readdirSync(parent).sort(); } catch { continue; }
+      for (const entry of entries) if (entry.startsWith('.d')) roots.push(join(parent, entry));
+    }
+  }
+  return roots.flatMap(hostRoot =>
+    WINDOWS_TAGS.map(([tag, kind]) => ({ path: hostRootPipeName(hostRoot, tag), hostRoot, kind })));
+}
+
 /** Default app-data parents per platform, matching the daemon's own layout. */
 function appDataParents(): string[] {
   const home = homedir();
@@ -88,17 +128,8 @@ function socketsUnder(hostRoot: string): OwnerEndpoint[] {
  */
 export function discoverOwnerEndpoints(): OwnerEndpoint[] {
   const explicit = process.env.CTENO_HOST_ROOT;
+  if (platform() === 'win32') return windowsEndpoints(explicit);
   if (explicit) return socketsUnder(explicit);
-
-  if (platform() === 'win32') {
-    // Named pipes live in the pipe namespace, not on disk. The daemon publishes
-    // this exact name; we cannot enumerate variants, so we offer the default.
-    return [{
-      path: '\\\\.\\pipe\\cteno-host',
-      hostRoot: '\\\\.\\pipe',
-      kind: 'release',
-    }];
-  }
 
   const found: OwnerEndpoint[] = [];
   for (const parent of appDataParents()) {

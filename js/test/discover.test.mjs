@@ -58,3 +58,27 @@ test('headless daemon under XDG data dir is discovered without CTENO_HOST_ROOT',
   const found = discoverOwnerEndpoints().map(e => e.path);
   assert.ok(found.includes(join(hostRoot, 'host.host.sock')), `got ${JSON.stringify(found)}`);
 });
+
+// Wire contract with the daemon's `host_root_pipe_name` (Rust vectors in
+// cteno-host-bridge-localrpc host_root_pipe_tests). AIOS #12: a fixed pipe
+// name let a client of one host root reach another root's daemon.
+const { hostRootPipeName } = await import('../dist/discover.js');
+
+test('windows pipe name is derived from the host root (daemon vectors)', () => {
+  assert.equal(hostRootPipeName(''), '\\\\.\\pipe\\cteno-host-cbf29ce484222325');
+  assert.equal(hostRootPipeName('a', 'dev'), '\\\\.\\pipe\\cteno-host-af63dc4c8601ec8c-dev');
+  assert.equal(
+    hostRootPipeName('C:\\Users\\x\\AppData\\Roaming\\.d1234'),
+    hostRootPipeName('c:/users/x/appdata/roaming/.d1234/'),
+  );
+  assert.notEqual(hostRootPipeName('C:\\r\\.d1111', 'dev'), hostRootPipeName('C:\\r\\.d2222', 'dev'));
+});
+
+test('windows discovery offers the pipes of CTENO_HOST_ROOT, not a fixed name', { skip: posix }, t => {
+  const root = mkdtempSync(join(tmpdir(), 'cteno-discover-win-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); delete process.env.CTENO_HOST_ROOT; });
+  process.env.CTENO_HOST_ROOT = root;
+  const found = discoverOwnerEndpoints().map(e => e.path);
+  assert.ok(found.includes(hostRootPipeName(root, 'dev')), JSON.stringify(found));
+  assert.ok(!found.includes('\\\\.\\pipe\\cteno-host'), JSON.stringify(found));
+});
