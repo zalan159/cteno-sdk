@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { npmPackage, openPayload, stagePayload, walk, wheel } from './pack-platform.mjs';
 
-test('archive paths containing a colon are local files, not tar remote hosts', () => {
+test('archive paths containing a colon are local files, not tar remote hosts @os-all', () => {
   const root = mkdtempSync(join(tmpdir(), 'sdk-tar-'));
   let extracted;
   const previous = process.cwd();
@@ -26,7 +26,7 @@ test('archive paths containing a colon are local files, not tar remote hosts', (
   }
 });
 
-test('dangling symlinks in payload or resources are skipped with a warning and do not break wheel or npm packaging', { skip: process.platform === 'win32' }, () => {
+test('dangling symlinks in payload or resources are skipped with a warning and do not break wheel or npm packaging @os-unix', { skip: process.platform === 'win32' }, () => {
   const root = mkdtempSync(join(tmpdir(), 'sdk-symlink-'));
   try {
     const binDir = join(root, 'bin');

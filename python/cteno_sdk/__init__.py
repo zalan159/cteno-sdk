@@ -9,7 +9,7 @@
             await cteno.configure_model(base_url="https://api.deepseek.com/anthropic/v1",
                                         model="deepseek-chat", api_key=os.environ["DEEPSEEK_API_KEY"],
                                         api_format="anthropic")
-            sid = await cteno.create(spec=AgentSpec(
+            sid = await cteno.create(permission_mode="bypassPermissions", spec=AgentSpec(
                 system_prompt="You are a food guide.",
                 client_tools=[ClientTool("lookup_place", "Find a place", {"type": "object"},
                                          handler=lambda args, ctx: {"name": args.get("name")})],

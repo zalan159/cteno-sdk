@@ -20,36 +20,34 @@ cteno.dispose();
 
 // README quickstart, verbatim.
 let text = ''; let ok = false;
-for await (const m of query({ prompt: 'Reply with exactly: hello from Cteno', cwd: '.' })) {
+for await (const m of query({ prompt: 'Reply with exactly: hello from Cteno', cwd: '.', permissionMode: 'bypassPermissions' })) {
   if (m.type === 'assistant' && (m.kind === undefined || m.kind === 'message')) { console.log(m.text); text += m.text; }
   if (m.type === 'result') { ok = m.ok; console.log(m.ok ? '[done]' : `[failed] ${m.error}`); }
 }
 if (!ok || !text.includes('hello from Cteno')) fail('quickstart', { text });
 out('quickstart', { ok: true, text });
 
-// Default permission policy: denied immediately, never stalls.
+// Plan mode: the shell call must not change anything, and never stalls.
 const s = await CtenoSession.open();
 out('reattach', { ok: s.daemon?.started === false });
-const sid = await s.create({ cwd: '.' });
+const PROBE = 'PROBE_TOOL: run touch sdk-probe.txt';
+const framesOf = run => run.messages.filter(m => m.type === 'assistant' && m.kind !== undefined && m.kind !== 'message' && m.kind !== 'thinking').map(m => `${m.kind}: ${String(m.text).slice(0, 300)}`);
+const sid = await s.create({ cwd: '.', permissionMode: 'plan' });
 const started = Date.now();
-const r = await s.run({ sessionId: sid, prompt: 'PROBE_TOOL: run touch sdk-probe.txt', timeoutMs: 120_000 });
+const r = await s.run({ sessionId: sid, prompt: PROBE, timeoutMs: 120_000 });
 const secs = (Date.now() - started) / 1000;
-const denied = r.messages.some(m => m.type === 'assistant' && /No approver is attached|denied/i.test(m.text));
-const resultsOf = run => run.messages.filter(m => m.type === 'assistant' && m.kind !== undefined && m.kind !== 'message' && m.kind !== 'thinking').map(m => `${m.kind}: ${String(m.text).slice(0, 300)}`);
-out('deny-default-frames', { frames: resultsOf(r) });
-const denyOk = r.ok && r.toolCalls.length > 0 && secs < 60 && !existsSync('sdk-probe.txt');
-out('deny-default', { ok: denyOk, secs, denied, tools: r.toolCalls.map(c => c.name) });
-if (!denyOk) fail('deny-default', { secs });
+out('plan-frames', { frames: framesOf(r) });
+const planOk = r.ok && r.toolCalls.length > 0 && secs < 60 && !existsSync('sdk-probe.txt');
+out('plan-changes-nothing', { ok: planOk, secs, tools: r.toolCalls.map(c => c.name) });
+if (!planOk) process.exit(1);
 
-// canUseTool allow path.
-const sid2 = await s.create({ cwd: '.' });
-const seen = [];
-const r2 = await s.run({ sessionId: sid2, prompt: 'PROBE_TOOL: run touch sdk-probe.txt', timeoutMs: 120_000,
-  canUseTool: req => { seen.push(req.toolName); return { allow: true }; } });
-out('allow-frames', { frames: resultsOf(r2) });
-const allowOk = r2.ok && seen.length > 0 && existsSync('sdk-probe.txt');
-out('canUseTool-allow', { ok: allowOk, seen });
-if (!allowOk) process.exit(1);
+// bypassPermissions: the same call runs without asking.
+const sid2 = await s.create({ cwd: '.', permissionMode: 'bypassPermissions' });
+const r2 = await s.run({ sessionId: sid2, prompt: PROBE, timeoutMs: 120_000 });
+out('bypass-frames', { frames: framesOf(r2) });
+const bypassOk = r2.ok && existsSync('sdk-probe.txt');
+out('bypass-runs', { ok: bypassOk });
+if (!bypassOk) process.exit(1);
 s.dispose();
 
 const machineId = readFileSync(`${layout.dataDir}/machine_id.txt`, 'utf8').trim();

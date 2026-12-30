@@ -202,21 +202,57 @@ async def _answers(endpoint: str, timeout: float = 1.5) -> bool:
     return (await _probe(endpoint, timeout)) is not _NOT_RUNNING
 
 
+_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+)
+_NUMERIC_ID_RE = re.compile(r"^(0|[1-9]\d*)$")
+
+
+def _parse_semver(v: str):
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if s.startswith(("v", "V")):
+        s = s[1:]
+    m = _SEMVER_RE.match(s)
+    if not m:
+        return None
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre = m.group(4).split(".") if m.group(4) else []
+    return core, pre
+
+
 def compare_versions(a: str, b: str) -> int:
-    """Numeric dotted-version compare (``2.10.10`` > ``2.9.28``); suffixes ignored."""
-    def parts(v: str):
-        out = []
-        for n in v.split("-")[0].split("."):
-            try:
-                out.append(int(n))
-            except ValueError:
-                out.append(0)
-        return out
-    x, y = parts(a), parts(b)
-    for i in range(max(len(x), len(y))):
-        d = (x[i] if i < len(x) else 0) - (y[i] if i < len(y) else 0)
-        if d:
-            return -1 if d < 0 else 1
+    """Strict SemVer 2.0.0 comparison (prerelease numeric/ASCII order, +build ignored)."""
+    pa, pb = _parse_semver(a), _parse_semver(b)
+    if pa is None or pb is None:
+        raise ValueError(f"Invalid SemVer: {a!r} vs {b!r}")
+    if pa[0] != pb[0]:
+        return -1 if pa[0] < pb[0] else 1
+    ap, bp = pa[1], pb[1]
+    if not ap and not bp:
+        return 0
+    if not ap:
+        return 1
+    if not bp:
+        return -1
+    for i in range(max(len(ap), len(bp))):
+        if i >= len(ap):
+            return -1
+        if i >= len(bp):
+            return 1
+        x, y = ap[i], bp[i]
+        if x == y:
+            continue
+        xn = bool(_NUMERIC_ID_RE.match(x))
+        yn = bool(_NUMERIC_ID_RE.match(y))
+        if xn and yn:
+            return -1 if int(x) < int(y) else 1
+        if xn != yn:
+            return -1 if xn else 1
+        return -1 if x < y else 1
     return 0
 
 
@@ -226,7 +262,10 @@ def needs_upgrade(running: Optional[str], bundled: Optional[str]) -> bool:
         return False
     if not running:
         return True
-    return compare_versions(running, bundled) < 0
+    try:
+        return compare_versions(running, bundled) < 0
+    except ValueError:
+        return False
 
 
 @dataclass

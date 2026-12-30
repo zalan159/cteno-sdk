@@ -37,7 +37,7 @@ lifecycle and troubleshooting.
 ```ts
 import { query } from '@cteno/sdk/core';
 
-for await (const message of query({ prompt: 'Summarize the files in this folder', cwd: './src' })) {
+for await (const message of query({ prompt: 'Summarize the files in this folder', cwd: './src', permissionMode: 'bypassPermissions' })) {
   if (message.type === 'assistant' && (message.kind === undefined || message.kind === 'message')) {
     console.log(message.text);   // answer text only; structured frames carry `kind`
   }
@@ -79,18 +79,13 @@ session.dispose();
 // ok is false when the model call failed; error then holds the provider's original text
 ```
 
-Tools that are not read-only need approval. Without one the SDK denies them at once
-(the model is told why), so nothing hangs. Decide per call with `canUseTool`
-on `send()` / `run()` / `query()`:
+`permissionMode` is required when a session is created:
 
-```ts
-await session.run({ sessionId: id, prompt: 'Run the tests',
-  canUseTool: req => req.toolName === 'Bash' ? { allow: true } : { allow: false, reason: 'no' } });
-```
+- `bypassPermissions`: tools run without asking. Only for a prompt and working directory you control.
+- `plan`: no built-in tool runs, not even file reads. The model can only answer in text and call your own client tools.
 
-or set `permissionMode` on `create()`: `acceptEdits` (file edits allowed),
-`plan` (no mutations), `bypassPermissions` (everything runs — only when you control
-the prompt and working directory).
+Limit a `bypassPermissions` session with `spec.tools.allow` / `deny`, for example
+`spec: { tools: { allow: ['read', 'grep', 'glob'] } }`.
 
 ## Your own agent: prompt, client tools, structured output
 
@@ -99,6 +94,7 @@ Needs daemon ≥ 2.10.10 (capability `sdk-session-spec-v1`).
 ```ts
 const id = await session.create({
   model: 'my-profile',
+  permissionMode: 'bypassPermissions',
   spec: {
     systemPrompt: 'You are a city guide. Answer with one recommendation.',
     tools: { allow: [] },                               // no built-in Cteno tools

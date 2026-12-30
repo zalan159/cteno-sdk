@@ -26,6 +26,7 @@ async def main() -> None:
             raise SystemExit("daemon lacks %s; upgrade Cteno" % AGENT_SPEC_CAPABILITY)
         sid = await cteno.create(
             model=sys.argv[1] if len(sys.argv) > 1 else None,
+            permission_mode="bypassPermissions",
             spec=AgentSpec(
                 system_prompt="You are a city guide. Use search_places, then recommend one place.",
                 tools={"allow": []},

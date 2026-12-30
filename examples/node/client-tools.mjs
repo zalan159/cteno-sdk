@@ -13,6 +13,7 @@ const session = await CtenoSession.open();
 try {
   const id = await session.create({
     model: process.argv[2],
+    permissionMode: 'bypassPermissions',
     spec: {
       systemPrompt: 'You are a city guide. Use search_places, then answer with exactly one place.',
       tools: { allow: [] },

@@ -1,5 +1,4 @@
 """Bundled-daemon unit tests (no daemon binary needed)."""
-import json
 import os
 import sys
 import unittest
@@ -7,11 +6,6 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from cteno_sdk import daemon  # noqa: E402
-from cteno_sdk.client import permission_request_of, resumed_card_of  # noqa: E402
-
-
-def row(data):
-    return {"text": json.dumps({"content": {"data": data}, "role": "agent"})}
 
 
 class DaemonTests(unittest.TestCase):
@@ -93,23 +87,21 @@ class DaemonTests(unittest.TestCase):
 
     def test_upgrade_policy(self):
         self.assertEqual(daemon.compare_versions("2.10.10", "2.9.28"), 1)
-        self.assertEqual(daemon.compare_versions("2.10", "2.10.0"), 0)
+        self.assertEqual(daemon.compare_versions("2.12.0", "2.12.1-rc.1"), -1)
+        self.assertEqual(daemon.compare_versions("2.12.1-rc.1", "2.12.1-rc.4"), -1)
+        self.assertEqual(daemon.compare_versions("2.12.1-rc.4", "2.12.1-rc.10"), -1)
+        self.assertEqual(daemon.compare_versions("2.12.1-rc.10", "2.12.1"), -1)
+        self.assertEqual(daemon.compare_versions("2.12.1-alpha.1", "2.12.1-beta.1"), -1)
+        self.assertEqual(daemon.compare_versions("2.12.1+build.1", "2.12.1+build.2"), 0)
+        self.assertEqual(daemon.compare_versions("2.12.1-rc.1+sha.1", "2.12.1"), -1)
         self.assertTrue(daemon.needs_upgrade("2.10.9", "2.10.10"))
+        self.assertTrue(daemon.needs_upgrade("2.12.1-rc.4", "2.12.1-rc.10"))
+        self.assertTrue(daemon.needs_upgrade("2.12.1-rc.10", "2.12.1"))
+        self.assertFalse(daemon.needs_upgrade("2.12.1", "2.12.1-rc.10"))
         self.assertFalse(daemon.needs_upgrade("2.10.10", "2.10.10"))
         self.assertFalse(daemon.needs_upgrade("2.11.0", "2.10.10"))
         self.assertTrue(daemon.needs_upgrade(None, "2.10.10"))
         self.assertFalse(daemon.needs_upgrade("2.10.9", None))
-
-    def test_card_park_and_resume_rows(self):
-        calls = {}
-        self.assertIsNone(permission_request_of(row({"type": "tool-call", "callId": "c1", "name": "Bash", "input": {"command": "ls"}}), "s", calls))
-        req = permission_request_of(row({"type": "tool-result", "callId": "c1", "output": json.dumps(
-            {"verdict": "pending", "proceed": False, "cardId": "card_1", "permissionPending": True})}), "s", calls)
-        self.assertEqual((req["id"], req["tool_name"], req["via"]), ("card_1", "Bash", "card"))
-        legacy = permission_request_of(row({"type": "permission-request", "permissionId": "p1", "toolName": "edit"}), "s")
-        self.assertEqual((legacy["id"], legacy["via"]), ("p1", "session"))
-        self.assertEqual(resumed_card_of(row({"type": "task_complete", "id": "confirmation:card_1"})), "card_1")
-        self.assertIsNone(resumed_card_of(row({"type": "task_complete", "id": "t1"})))
 
     def test_lock_held(self):
         import tempfile

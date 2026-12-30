@@ -24,13 +24,15 @@ async function listenAt(path) {
   return server;
 }
 
-test('finds desktop, dev and headless owner sockets; skips public listener and plain files', { skip: !posix }, async t => {
+test('finds desktop, dev and headless owner sockets; skips public listener and plain files @os-unix', { skip: !posix }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'cteno-discover-'));
   const servers = [];
+  const savedHostRoot = process.env.CTENO_HOST_ROOT;
   t.after(() => {
     for (const s of servers) s.close();
     rmSync(root, { recursive: true, force: true });
-    delete process.env.CTENO_HOST_ROOT;
+    if (savedHostRoot === undefined) delete process.env.CTENO_HOST_ROOT;
+    else process.env.CTENO_HOST_ROOT = savedHostRoot;
   });
   for (const name of ['host.sock', 'host.dev.sock', 'host.host.sock', 'host.sock.public']) {
     servers.push(await listenAt(join(root, name)));
@@ -42,16 +44,18 @@ test('finds desktop, dev and headless owner sockets; skips public listener and p
   assert.deepEqual(found, ['host.dev.sock', 'host.host.sock', 'host.sock']);
 });
 
-test('headless daemon under XDG data dir is discovered without CTENO_HOST_ROOT', { skip: process.platform !== 'linux' }, async t => {
+test('headless daemon under XDG data dir is discovered without CTENO_HOST_ROOT @os-linux', { skip: process.platform !== 'linux' }, async t => {
   const xdg = mkdtempSync(join(tmpdir(), 'cteno-xdg-'));
   const hostRoot = join(xdg, '.d4078');
   mkdirSync(hostRoot);
   const server = await listenAt(join(hostRoot, 'host.host.sock'));
   const saved = process.env.XDG_DATA_HOME;
+  const savedHostRoot = process.env.CTENO_HOST_ROOT;
   t.after(() => {
     server.close();
     rmSync(xdg, { recursive: true, force: true });
     if (saved === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = saved;
+    if (savedHostRoot === undefined) delete process.env.CTENO_HOST_ROOT; else process.env.CTENO_HOST_ROOT = savedHostRoot;
   });
   delete process.env.CTENO_HOST_ROOT;
   process.env.XDG_DATA_HOME = xdg;
@@ -74,9 +78,14 @@ test('windows pipe name is derived from the host root (daemon vectors)', () => {
   assert.notEqual(hostRootPipeName('C:\\r\\.d1111', 'dev'), hostRootPipeName('C:\\r\\.d2222', 'dev'));
 });
 
-test('windows discovery offers the pipes of CTENO_HOST_ROOT, not a fixed name', { skip: posix }, t => {
+test('windows discovery offers the pipes of CTENO_HOST_ROOT, not a fixed name @os-windows', { skip: posix }, t => {
   const root = mkdtempSync(join(tmpdir(), 'cteno-discover-win-'));
-  t.after(() => { rmSync(root, { recursive: true, force: true }); delete process.env.CTENO_HOST_ROOT; });
+  const savedHostRoot = process.env.CTENO_HOST_ROOT;
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (savedHostRoot === undefined) delete process.env.CTENO_HOST_ROOT;
+    else process.env.CTENO_HOST_ROOT = savedHostRoot;
+  });
   process.env.CTENO_HOST_ROOT = root;
   const found = discoverOwnerEndpoints().map(e => e.path);
   assert.ok(found.includes(hostRootPipeName(root, 'dev')), JSON.stringify(found));

@@ -297,64 +297,21 @@ async def _open_endpoint(endpoint: str, timeout: float) -> "_Transport":
     return _Transport(reader, writer)
 
 
-NO_APPROVER_REASON = (
-    "No approver is attached to this SDK session, so tools that need approval are denied. "
-    "The developer can allow them with permission_mode or a can_use_tool callback.")
+PERMISSION_MODES = ("bypassPermissions", "plan")
 
 
-def _envelope_data(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    try:
-        envelope = json.loads(entry.get("text") or "")
-    except (ValueError, TypeError):
-        return None
-    content = envelope.get("content") if _obj(envelope) else None
-    data = content.get("data") if _obj(content) else None
-    return data if _obj(data) else None
+_NOT_GIVEN: Any = object()
+_CAN_USE_TOOL_REMOVED = (
+    "can_use_tool was removed: tools are no longer approved per call. "
+    "Limit the session with permission_mode and AgentSpec(tools={'allow': [...]}), "
+    "or check arguments in a client tool; see \"Migration\" in cteno-sdk CHANGELOG.md")
 
 
-def permission_request_of(entry: Dict[str, Any], session_id: str,
-                          calls: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """An approval request carried by a stored message row, or None.
-
-    Two daemon shapes: a parked call (a ``tool-result`` whose output is
-    ``{permissionPending: true, cardId}``, answered with ``card-answer``) and
-    the older in-turn ``permission-request`` frame (answered on
-    ``<session>:permission``). ``calls`` remembers tool-call frames so a parked
-    result can name its tool.
-    """
-    data = _envelope_data(entry)
-    if data is None:
-        return None
-    if calls is None:
-        calls = {}
-    if data.get("type") == "tool-call" and isinstance(data.get("callId"), str):
-        calls[data["callId"]] = {"name": str(data.get("name") or ""), "input": data.get("input")}
-        return None
-    if data.get("type") == "tool-result" and isinstance(data.get("output"), str):
-        try:
-            output = json.loads(data["output"])
-        except (ValueError, TypeError):
-            return None
-        if not _obj(output) or output.get("permissionPending") is not True or not isinstance(output.get("cardId"), str):
-            return None
-        call = calls.get(data.get("callId")) or {}
-        return {"session_id": session_id, "id": output["cardId"], "tool_name": call.get("name", ""),
-                "input": call.get("input"), "description": None, "via": "card"}
-    if data.get("type") != "permission-request" or not data.get("permissionId"):
-        return None
-    return {"session_id": session_id, "id": str(data["permissionId"]), "tool_name": str(data.get("toolName") or ""),
-            "input": data.get("options"), "description": data.get("description"), "via": "session"}
-
-
-def resumed_card_of(entry: Dict[str, Any]) -> Optional[str]:
-    """Card id whose resumed (post-answer) turn this row completes, if any."""
-    data = _envelope_data(entry)
-    if data is None or data.get("type") != "task_complete":
-        return None
-    ident = data.get("id")
-    if isinstance(ident, str) and ident.startswith("confirmation:"):
-        return ident[len("confirmation:"):]
-    return None
+def _require_permission_mode(value: Optional[str]) -> str:
+    if value in PERMISSION_MODES:
+        return str(value)
+    problem = "permission_mode is required" if value is None else "Unknown permission_mode %r" % (value,)
+    raise ValueError("%s; use one of: %s" % (problem, ", ".join(PERMISSION_MODES)))
 
 
 # --------------------------------------------------------------------------
@@ -514,22 +471,27 @@ class CtenoSession:
     async def create(self, *, cwd: Optional[str] = None, model: Optional[str] = None,
                      title: Optional[str] = None, permission_mode: Optional[str] = None,
                      agent_type: Optional[str] = None, reasoning_effort: Optional[str] = None,
-                     initial_goal: Optional[Dict[str, Any]] = None, mcp_servers: Optional[List[str]] = None,
+                     mcp_servers: Optional[List[str]] = None,
                      spec: Optional[AgentSpec] = None, extra_params: Optional[Dict[str, Any]] = None,
                      timeout: float = 60.0) -> str:
         """Create a session; every create-thread parameter plus the agent spec.
+
+        ``permission_mode`` is required: ``"bypassPermissions"`` (tools run without
+        asking) or ``"plan"`` (no built-in tool runs, not even file reads). Narrow a
+        ``"bypassPermissions"`` session with ``AgentSpec(tools={"allow": [...]})``.
 
         Client tools with a ``handler`` are served by THIS connection; keep it
         open while the session runs.
         """
         params: Dict[str, Any] = dict(extra_params or {})
+        params["permissionMode"] = _require_permission_mode(permission_mode)
         # The daemon resolves a relative path against ITS working directory,
         # so make it absolute here: cwd="." means the caller's directory.
         if cwd:
             cwd = os.path.abspath(os.path.expanduser(cwd))
         for key, value in (("workdir", cwd), ("modelId", model), ("title", title),
-                           ("permissionMode", permission_mode), ("agent", agent_type),
-                           ("reasoningEffort", reasoning_effort), ("initialGoal", initial_goal)):
+                           ("agent", agent_type),
+                           ("reasoningEffort", reasoning_effort)):
             if value:
                 params[key] = value
         if spec is not None:
@@ -631,59 +593,32 @@ class CtenoSession:
                 pass
         return unsubscribe
 
+    async def _set_permission_mode(self, session_id: str, given: str) -> None:
+        """The daemon answers only after the mode is saved, so the prompt that follows runs under it."""
+        mode = _require_permission_mode(given)
+        # The setter exists only while the session is connected.
+        connected = await self.call("reconnect-session", {"sessionId": session_id})
+        if not _obj(connected) or connected.get("status") == "error":
+            message = connected.get("message") if _obj(connected) else None
+            raise SdkError("REMOTE", str(message or "reconnect-session failed"), connected)
+        await self._t.request("%s:set-permission-mode" % session_id, {"mode": mode})
+
     async def run(self, session_id: str, prompt: str, timeout: float = 600.0,
-                  can_use_tool: Optional[Callable[[Dict[str, Any]], Any]] = None) -> RunResult:
+                  can_use_tool: Any = _NOT_GIVEN, *, permission_mode: Optional[str] = None) -> RunResult:
         """Send one prompt and wait for the turn; collect text / structured output / tool calls.
 
-        Tools that need approval are decided by ``can_use_tool(request)``
-        (return True/False or ``{"allow": bool, "reason": str}``, may be async);
-        without it they are denied at once. Nothing waits for a human.
+        ``permission_mode`` is saved for the session before the prompt is sent. Leave it
+        out to keep the session's mode; one saved under the removed ``default`` or
+        ``acceptEdits`` has become ``bypassPermissions``.
+
+        ``can_use_tool`` was removed; passing it raises ``TypeError``.
         """
+        # Ignoring the callback would run the tools it meant to refuse.
+        if can_use_tool is not _NOT_GIVEN:
+            raise TypeError(_CAN_USE_TOOL_REMOVED)
+        if permission_mode is not None:
+            await self._set_permission_mode(session_id, permission_mode)
         messages: List[Dict[str, Any]] = []
-        answered: set = set()
-        calls: Dict[str, Dict[str, Any]] = {}
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        # A parked call ends the daemon turn; the host only resumes it once the
-        # session is idle, so card answers wait for the turn reply. `pending`
-        # holds answered cards whose resumed turn has not completed yet.
-        parked: List[Dict[str, Any]] = []
-        pending: set = set()
-        changed = asyncio.Event()
-
-        async def decide(request: Dict[str, Any]) -> tuple:
-            if can_use_tool is None:
-                return False, NO_APPROVER_REASON
-            try:
-                verdict = can_use_tool(request)
-                if inspect.isawaitable(verdict):
-                    verdict = await verdict
-                if isinstance(verdict, dict):
-                    return bool(verdict.get("allow")), str(verdict.get("reason") or "Denied by the SDK client")
-                return bool(verdict), "Denied by the SDK client"
-            except Exception as exc:  # noqa: BLE001
-                return False, "can_use_tool raised: %s" % exc
-
-        async def approve(request: Dict[str, Any]) -> None:
-            allow, reason = await decide(request)
-            params = ({"id": request["id"], "approved": True} if allow else
-                      {"id": request["id"], "approved": False, "decision": "denied", "reason": reason})
-            try:
-                await self._t.request("%s:permission" % session_id, params)
-            except SdkError:
-                pass
-
-        async def answer_card(request: Dict[str, Any]) -> None:
-            allow, reason = await decide(request)
-            params: Dict[str, Any] = {"cardId": request["id"], "choiceIds": ["allow_once" if allow else "deny"], "actor": "sdk"}
-            if not allow:
-                params["note"] = reason
-            pending.add(request["id"])
-            try:
-                await self.call("card-answer", params)
-            except SdkError:
-                pending.discard(request["id"])
-                changed.set()
 
         def listener(method: str, params: Any) -> None:
             if method != "local-session-event" or not _obj(params):
@@ -691,18 +626,6 @@ class CtenoSession:
             payload = params.get("payload")
             if (params.get("channel") == "local-session:message-appended" and _obj(payload)
                     and payload.get("sessionId") == session_id and _obj(payload.get("message"))):
-                card = resumed_card_of(payload["message"])
-                if card and card in pending:
-                    pending.discard(card)
-                    changed.set()
-                request = permission_request_of(payload["message"], session_id, calls)
-                if request and request["id"] not in answered:
-                    answered.add(request["id"])
-                    if request["via"] == "card":
-                        parked.append(request)
-                        changed.set()
-                    else:
-                        asyncio.ensure_future(approve(request))
                 decoded = _decode_message(payload["message"], session_id)
                 if decoded:
                     messages.append(decoded)
@@ -714,20 +637,6 @@ class CtenoSession:
                 self._subscribed = True
             reply = await self.call("send-thread-message",
                                     {"sessionId": session_id, "message": prompt, "wait": True}, timeout)
-            failed = _obj(reply) and reply.get("success") is False
-            while not failed and (parked or pending):
-                while parked:
-                    await answer_card(parked.pop(0))
-                if not pending:
-                    continue
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise SdkError("TIMEOUT", "Turn did not finish after a tool approval; host execution may continue")
-                changed.clear()
-                try:
-                    await asyncio.wait_for(changed.wait(), min(remaining, 0.5))
-                except asyncio.TimeoutError:
-                    pass
         finally:
             off()
         ok = not (_obj(reply) and reply.get("success") is False)

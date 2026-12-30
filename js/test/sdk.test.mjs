@@ -16,7 +16,7 @@ test('raw RPC requires explicit acknowledgement; hello does not', async () => {
   await client.hello();
   assert.equal(calls.length, 1); assert.equal(calls[0][0], '__rpc.hello');
 });
-test('newline IPC: framing, correlation, explicit subscription, unicode, errors, timeout and cancellation', async () => {
+test('newline IPC: framing, correlation, explicit subscription, unicode, errors, timeout and cancellation @os-all', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sdk-ipc-'));
   const path = process.platform === 'win32' ? `\\\\.\\pipe\\cteno-sdk-${process.pid}` : join(dir, 'host.sock');
   const received = []; const connections = new Set();

@@ -28,7 +28,7 @@ async def main():
     async with await CtenoSession.open() as cteno:          # starts the bundled daemon if needed
         await cteno.configure_model(base_url="https://api.openai.com/v1", model="gpt-4.1-mini",
                                     api_key=os.environ["OPENAI_API_KEY"])   # once; stays the default
-        sid = await cteno.create(cwd=".")
+        sid = await cteno.create(cwd=".", permission_mode="bypassPermissions")
         result = await cteno.run(sid, "Reply with exactly: hello from Cteno")
         print(result.text if result.ok else result.error)   # hello from Cteno
         await cteno.close_session(sid)
@@ -43,14 +43,14 @@ segment makes `configure_model()` raise `SdkError` naming the full URL it would 
 requested. `result.ok` is `False` when the turn failed (model 404/401/429, quota,
 timeout); `result.error` is the original error text and `result.error_kind` its class.
 
-Tools that are not read-only are denied at once unless you approve them:
+`permission_mode` is required:
 
-```python
-result = await cteno.run(sid, "Run the tests", can_use_tool=lambda req: req["tool_name"] == "Bash")
-```
+- `"bypassPermissions"`: tools run without asking. Only for a prompt and working directory you control.
+- `"plan"`: no built-in tool runs, not even file reads. The model can only answer in text and call your own client tools.
 
-`can_use_tool` may be async and may return `{"allow": False, "reason": "..."}`. The
-daemon keeps running after your process exits; `await stop_daemon()` stops it.
+Limit a `"bypassPermissions"` session with `AgentSpec(tools={"allow": ["read", "grep", "glob"]})`.
+
+The daemon keeps running after your process exits; `await stop_daemon()` stops it.
 
 ## Your own agent
 
@@ -63,7 +63,7 @@ async def search_places(args, ctx):          # runs in YOUR process
 
 async def main():
     async with await CtenoSession.open() as cteno:      # bundled daemon, or open("/path/to/host.sock")
-        sid = await cteno.create(model="my-profile", spec=AgentSpec(
+        sid = await cteno.create(model="my-profile", permission_mode="bypassPermissions", spec=AgentSpec(
             system_prompt="You are a city guide.",
             tools={"allow": []},
             client_tools=[ClientTool("search_places", "Search places",

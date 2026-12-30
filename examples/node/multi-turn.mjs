@@ -7,7 +7,7 @@ try {
   const profiles = await session.listProfiles();
   console.log('profiles:', profiles.map(p => p.id).join(', ') || '(daemon default)');
 
-  const id = await session.create({ cwd: process.cwd(), title: 'sdk multi-turn example' });
+  const id = await session.create({ cwd: process.cwd(), title: 'sdk multi-turn example', permissionMode: 'bypassPermissions' });
   for (const prompt of ['Pick a random fruit and remember it.', 'Which fruit did you pick?']) {
     const result = await session.run({ sessionId: id, prompt });
     console.log(`> ${prompt}\n${result.ok ? result.text : `error: ${result.error}`}\n`);

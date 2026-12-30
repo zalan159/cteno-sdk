@@ -16,7 +16,7 @@ for (let i = 1; i <= rounds; i++) {
   writeFileSync(process.env.MOCK_LOG, '');
   const s = await CtenoSession.open();
   const started = s.daemon?.started;
-  const sid = await s.create({ cwd: '.' });
+  const sid = await s.create({ cwd: '.', permissionMode: 'bypassPermissions' });
   let r = await s.run({ sessionId: sid, prompt: 'PROBE_TOOL: run touch restart-probe.txt', timeoutMs: 120_000 });
   let retried = false;
   if (!r.ok && NOT_READY.test(String(r.error))) {

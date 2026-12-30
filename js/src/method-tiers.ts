@@ -131,6 +131,7 @@ const INTERNAL_PREFIXES: readonly string[] = Object.freeze([
 
 /** Individually-named internal methods that do not share a family prefix. */
 const INTERNAL_METHODS: ReadonlySet<string> = new Set([
+  'resolve-host-plugin-index',
   'managed-llm-keys-save',
   'cloud-http-request',
   'host-happy-server-url',

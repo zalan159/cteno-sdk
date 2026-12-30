@@ -69,7 +69,7 @@ function startFakeHost(handlers = {}) {
   });
 }
 
-test('query streams a turn and ends on result', async () => {
+test('query streams a turn and ends on result @os-unix', async () => {
   const host = await startFakeHost({
     'create-thread': () => ({ success: true, sessionId: 's1' }),
     'send-thread-message': async (params, { push }) => {
@@ -86,7 +86,7 @@ test('query streams a turn and ends on result', async () => {
   });
   try {
     const seen = [];
-    for await (const message of query({ prompt: 'ping', socketPath: host.path })) seen.push(message);
+    for await (const message of query({ prompt: 'ping', permissionMode: 'bypassPermissions', socketPath: host.path })) seen.push(message);
     assert.equal(seen.at(-1).type, 'result');
     assert.equal(seen.at(-1).ok, true);
     assert.ok(seen.some(m => m.type === 'user' && m.text === 'ping'));
@@ -95,7 +95,7 @@ test('query streams a turn and ends on result', async () => {
   } finally { host.close(); }
 });
 
-test('query surfaces a host-reported turn failure without throwing', async () => {
+test('query surfaces a host-reported turn failure without throwing @os-unix', async () => {
   const host = await startFakeHost({
     'create-thread': () => ({ success: true, sessionId: 's1' }),
     'send-thread-message': () => ({ success: false, error: 'model unavailable' }),
@@ -103,7 +103,7 @@ test('query surfaces a host-reported turn failure without throwing', async () =>
   });
   try {
     const seen = [];
-    for await (const message of query({ prompt: 'ping', socketPath: host.path })) seen.push(message);
+    for await (const message of query({ prompt: 'ping', permissionMode: 'bypassPermissions', socketPath: host.path })) seen.push(message);
     const result = seen.at(-1);
     assert.equal(result.type, 'result');
     assert.equal(result.ok, false);
@@ -111,17 +111,17 @@ test('query surfaces a host-reported turn failure without throwing', async () =>
   } finally { host.close(); }
 });
 
-test('create failure rejects with the host error text', async () => {
+test('create failure rejects with the host error text @os-unix', async () => {
   const host = await startFakeHost({ 'create-thread': () => ({ success: false, error: 'bad workdir' }) });
   try {
     await assert.rejects(
-      (async () => { for await (const _ of query({ prompt: 'x', socketPath: host.path })) { /* drain */ } })(),
+      (async () => { for await (const _ of query({ prompt: 'x', permissionMode: 'bypassPermissions', socketPath: host.path })) { /* drain */ } })(),
       /bad workdir/,
     );
   } finally { host.close(); }
 });
 
-test('events for other sessions are ignored', async () => {
+test('events for other sessions are ignored @os-unix', async () => {
   const host = await startFakeHost({
     'create-thread': () => ({ success: true, sessionId: 's1' }),
     'send-thread-message': async (_params, { push }) => {
@@ -137,13 +137,13 @@ test('events for other sessions are ignored', async () => {
   });
   try {
     const seen = [];
-    for await (const message of query({ prompt: 'ping', socketPath: host.path })) seen.push(message);
+    for await (const message of query({ prompt: 'ping', permissionMode: 'bypassPermissions', socketPath: host.path })) seen.push(message);
     assert.ok(!seen.some(m => m.text === 'leak'));
     assert.ok(seen.some(m => m.text === 'mine'));
   } finally { host.close(); }
 });
 
-test('live tool-call and tool-result frames reach the consumer intact', async () => {
+test('live tool-call and tool-result frames reach the consumer intact @os-unix', async () => {
   // These are the exact envelopes the runtime pushes through AcpMessageSender
   // (autonomous_agent.rs) and the host wraps as an `acp` content frame. A
   // consumer that wants Claude-Code-style tool visibility reads them off
@@ -174,7 +174,7 @@ test('live tool-call and tool-result frames reach the consumer intact', async ()
   });
   try {
     const frames = [];
-    for await (const message of query({ prompt: 'ping', socketPath: host.path })) {
+    for await (const message of query({ prompt: 'ping', permissionMode: 'bypassPermissions', socketPath: host.path })) {
       if (message.type === 'assistant' && message.data?.content?.type === 'acp') {
         frames.push(message.data.content.data);
       }
@@ -192,7 +192,7 @@ test('live tool-call and tool-result frames reach the consumer intact', async ()
   } finally { host.close(); }
 });
 
-test('structured assistant envelopes expose text and parsed data', async () => {
+test('structured assistant envelopes expose text and parsed data @os-unix', async () => {
   const envelope = JSON.stringify({ content: { data: { message: 'human readable' }, type: 'notice' } });
   const host = await startFakeHost({
     'create-thread': () => ({ success: true, sessionId: 's1' }),
@@ -206,7 +206,7 @@ test('structured assistant envelopes expose text and parsed data', async () => {
   });
   try {
     let assistant;
-    for await (const message of query({ prompt: 'ping', socketPath: host.path })) {
+    for await (const message of query({ prompt: 'ping', permissionMode: 'bypassPermissions', socketPath: host.path })) {
       if (message.type === 'assistant') assistant = message;
     }
     assert.equal(assistant.text, 'human readable');
@@ -214,7 +214,7 @@ test('structured assistant envelopes expose text and parsed data', async () => {
   } finally { host.close(); }
 });
 
-test('query does not close a session it did not create', async () => {
+test('query does not close a session it did not create @os-unix', async () => {
   let closed = 0;
   const host = await startFakeHost({
     'send-thread-message': () => ({ success: true }),
@@ -226,7 +226,7 @@ test('query does not close a session it did not create', async () => {
   } finally { host.close(); }
 });
 
-test('breaking out of the stream still releases the connection', async () => {
+test('breaking out of the stream still releases the connection @os-unix', async () => {
   const host = await startFakeHost({
     'create-thread': () => ({ success: true, sessionId: 's1' }),
     'send-thread-message': async (_params, { push }) => {
@@ -239,7 +239,7 @@ test('breaking out of the stream still releases the connection', async () => {
     'close-session': () => ({ success: true }),
   });
   try {
-    for await (const message of query({ prompt: 'ping', socketPath: host.path })) {
+    for await (const message of query({ prompt: 'ping', permissionMode: 'bypassPermissions', socketPath: host.path })) {
       if (message.type === 'assistant') break;
     }
     // Reaching here without hanging is the assertion.
@@ -247,14 +247,14 @@ test('breaking out of the stream still releases the connection', async () => {
   } finally { host.close(); }
 });
 
-test('unreachable socket produces an actionable transport error', async () => {
+test('unreachable socket produces an actionable transport error @os-unix', async () => {
   await assert.rejects(
     CtenoSession.open({ socketPath: '/nonexistent/cteno-core-sdk.sock', timeoutMs: 1000 }),
     error => error.code === 'TRANSPORT',
   );
 });
 
-test('listSessions and listProfiles normalize host rows', async () => {
+test('listSessions and listProfiles normalize host rows @os-unix', async () => {
   const host = await startFakeHost({
     'list-sessions': () => ({ sessions: [{ id: 's1', title: 'T', path: '/tmp', active: true, activeAt: 42 }] }),
     'list-profiles': () => ({ profiles: [{ id: 'p1', name: 'Test', chat: { model: 'm1' } }] }),
@@ -269,7 +269,7 @@ test('listSessions and listProfiles normalize host rows', async () => {
   } finally { host.close(); }
 });
 
-test('listSessions reads title/workdir from daemon metadata rows', async () => {
+test('listSessions reads title/workdir from daemon metadata rows @os-unix', async () => {
   // Real daemon rows carry the title and path under `metadata`, not top level.
   const host = await startFakeHost({
     'list-sessions': () => ({ sessions: [{ id: 's2', active: false, activeAt: 7, metadata: { name: 'From meta', path: '/w' } }] }),
@@ -281,7 +281,7 @@ test('listSessions reads title/workdir from daemon metadata rows', async () => {
   } finally { host.close(); }
 });
 
-test('create with a spec fails clearly on a daemon without sdk-session-spec-v1', async () => {
+test('create with a spec fails clearly on a daemon without sdk-session-spec-v1 @os-unix', async () => {
   let created = false;
   const host = await startFakeHost({
     '__rpc.hello': () => ({ capabilities: ['hooks-subscribe-v1'] }),
@@ -289,25 +289,25 @@ test('create with a spec fails clearly on a daemon without sdk-session-spec-v1',
   });
   const session = await CtenoSession.open({ socketPath: host.path });
   try {
-    await assert.rejects(session.create({ spec: { systemPrompt: 'x' } }), error =>
+    await assert.rejects(session.create({ permissionMode: 'plan', spec: { systemPrompt: 'x' } }), error =>
       error.code === 'PROTOCOL' && /sdk-session-spec-v1/.test(error.message) && /2\.10\.10/.test(error.message));
     assert.equal(created, false, 'no session may be created when the spec would be ignored');
   } finally { session.dispose(); host.close(); }
 });
 
-test('create sends a relative cwd as an absolute path from the caller', async () => {
+test('create sends a relative cwd as an absolute path from the caller @os-unix', async () => {
   let seen;
   const host = await startFakeHost({ 'create-thread': params => { seen = params; return { success: true, sessionId: 's1' }; } });
   const session = await CtenoSession.open({ socketPath: host.path });
   try {
-    await session.create({ cwd: '.' });
+    await session.create({ cwd: '.', permissionMode: 'plan' });
     assert.equal(seen.workdir, process.cwd());
-    await session.create({ cwd: '/abs/dir' });
+    await session.create({ cwd: '/abs/dir', permissionMode: 'plan' });
     assert.equal(seen.workdir, '/abs/dir');
   } finally { session.dispose(); host.close(); }
 });
 
-test('call rejects an already-scoped method name', async () => {
+test('call rejects an already-scoped method name @os-unix', async () => {
   const host = await startFakeHost({});
   try {
     const client = await CtenoSession.open({ socketPath: host.path });
@@ -316,7 +316,7 @@ test('call rejects an already-scoped method name', async () => {
   } finally { host.close(); }
 });
 
-test('trace camelCases the host snake_case event fields', async () => {
+test('trace camelCases the host snake_case event fields @os-unix', async () => {
   const host = await startFakeHost({
     'get-session-trace': () => ({
       success: true,
@@ -349,7 +349,7 @@ test('trace camelCases the host snake_case event fields', async () => {
   } finally { host.close(); }
 });
 
-test('trace surfaces a host-reported failure as a REMOTE error', async () => {
+test('trace surfaces a host-reported failure as a REMOTE error @os-unix', async () => {
   const host = await startFakeHost({
     'get-session-trace': () => ({ success: false, error: 'Session not found' }),
   });
@@ -361,8 +361,10 @@ test('trace surfaces a host-reported failure as a REMOTE error', async () => {
   } finally { host.close(); }
 });
 
-test('hooks.on subscribes, answers __hooks.call with the handler outcome, fails open on throw', async () => {
+test('hooks.on subscribes, answers __hooks.call with the handler outcome, fails open on throw @os-unix', async () => {
   const replies = [];
+  let resolveReplies;
+  const twoReplies = new Promise((r) => { resolveReplies = r; });
   let raw;
   const host = await startFakeHost({
     '__rpc.hello': () => ({ capabilities: ['hooks-subscribe-v1'] }),
@@ -371,7 +373,11 @@ test('hooks.on subscribes, answers __hooks.call with the handler outcome, fails 
       assert.deepEqual(params.events, [{ event: 'PreRpc', matcher: 'delete-session' }]);
       return { subscriptionId: 'hs-1', events: ['PreRpc'] };
     },
-    '__hooks.reply': params => { replies.push(params); return { ok: true }; },
+    '__hooks.reply': params => {
+      replies.push(params);
+      if (replies.length >= 2) resolveReplies();
+      return { ok: true };
+    },
     '__hooks.unsubscribe': () => ({ unsubscribed: true }),
   });
   const session = await CtenoSession.open({ socketPath: host.path });
@@ -385,7 +391,7 @@ test('hooks.on subscribes, answers __hooks.call with the handler outcome, fails 
     raw({ method: '__hooks.call', params: { callId: 'c1', subscriptionId: 'hs-1', hook_event_name: 'PreRpc', matcher: 'delete-session', payload: {} } });
     raw({ method: '__hooks.call', params: { callId: 'c2', subscriptionId: 'hs-1', hook_event_name: 'PreRpc', matcher: 'delete-session', payload: {} } });
     raw({ method: '__hooks.call', params: { callId: 'c3', subscriptionId: 'OTHER', hook_event_name: 'PreRpc', matcher: 'x', payload: {} } });
-    for (let i = 0; i < 50 && replies.length < 2; i += 1) await new Promise(r => setTimeout(r, 10));
+    await twoReplies;
     assert.equal(replies.length, 2);
     assert.deepEqual(replies.find(r => r.callId === 'c1').outcome, { decision: 'deny', reason: 'no delete-session' });
     assert.deepEqual(replies.find(r => r.callId === 'c2').outcome, {});
@@ -393,7 +399,7 @@ test('hooks.on subscribes, answers __hooks.call with the handler outcome, fails 
   } finally { session.dispose(); host.close(); }
 });
 
-test('hooks.on refuses a daemon without the capability', async () => {
+test('hooks.on refuses a daemon without the capability @os-unix', async () => {
   const host = await startFakeHost({ '__rpc.hello': () => ({ capabilities: [] }) });
   const session = await CtenoSession.open({ socketPath: host.path });
   try {
@@ -401,8 +407,91 @@ test('hooks.on refuses a daemon without the capability', async () => {
   } finally { session.dispose(); host.close(); }
 });
 
-test('create sends every daemon param and the normalized agent spec; serves client tools fail-closed', async () => {
+test('create requires one of the two permission modes and sends nothing otherwise @os-unix', async () => {
+  const seen = [];
+  const host = await startFakeHost({
+    'create-thread': params => { seen.push(params); return { success: true, sessionId: `s${seen.length}` }; },
+  });
+  const session = await CtenoSession.open({ socketPath: host.path });
+  try {
+    await assert.rejects(session.create({ cwd: '.' }), /permissionMode is required; use one of: bypassPermissions, plan/);
+    for (const permissionMode of ['default', 'acceptEdits', 'yolo', null]) {
+      await assert.rejects(session.create({ cwd: '.', permissionMode }), /Unknown permissionMode .*use one of: bypassPermissions, plan/);
+    }
+    assert.equal(seen.length, 0);
+    await session.create({ cwd: '.', permissionMode: 'bypassPermissions' });
+    await session.create({ cwd: '.', permissionMode: 'plan' });
+    assert.deepEqual(seen.map(params => params.permissionMode), ['bypassPermissions', 'plan']);
+  } finally { session.dispose(); host.close(); }
+});
+
+test('a removed canUseTool callback is refused, never ignored', async () => {
+  const seen = [];
+  const record = method => params => { seen.push(method); return { success: true, sessionId: 's1' }; };
+  const host = await startFakeHost({ 'create-thread': record('create-thread'), 'send-thread-message': record('send-thread-message') });
+  const session = await CtenoSession.open({ socketPath: host.path });
+  const drain = async stream => { for await (const _ of stream) { /* drain */ } };
+  const removed = /canUseTool was removed.*Migration.*CHANGELOG/;
+  try {
+    for (const canUseTool of [() => ({ allow: false }), undefined]) {
+      const base = { prompt: 'x', permissionMode: 'bypassPermissions', canUseTool };
+      await assert.rejects(session.create({ cwd: '.', permissionMode: 'bypassPermissions', canUseTool }), removed);
+      await assert.rejects(session.run({ sessionId: 's1', prompt: 'x', canUseTool }), removed);
+      await assert.rejects(drain(session.send({ sessionId: 's1', prompt: 'x', canUseTool })), removed);
+      await assert.rejects(drain(query({ ...base, socketPath: host.path })), removed);
+      await assert.rejects(drain(query({ ...base, sessionId: 's1', socketPath: host.path })), removed);
+    }
+    assert.deepEqual(seen, []);
+  } finally { session.dispose(); host.close(); }
+});
+
+test('a session is continued as it is, or under the mode that is passed @os-unix', async () => {
+  const calls = [];
+  let saving = {};
+  let connecting = { status: 'already_connected' };
+  const host = await startFakeHost({
+    'reconnect-session': () => { calls.push('reconnect'); return connecting; },
+    's1:set-permission-mode': ({ mode }, { reply }) => {
+      calls.push(`set:${mode}`);
+      if (saving.error) { reply(saving); return undefined; }
+      return { status: 'ok' };
+    },
+    'send-thread-message': () => { calls.push('send'); return { success: true }; },
+  });
+  const session = await CtenoSession.open({ socketPath: host.path });
+  const drain = async stream => { for await (const _ of stream) { /* drain */ } };
+  const took = () => calls.splice(0);
+  const turn = { sessionId: 's1', prompt: 'x' };
+  try {
+    // Nothing is asked of the host first: what the session was saved under is not the SDK's business.
+    assert.equal((await session.run(turn)).ok, true);
+    await drain(session.send(turn));
+    await drain(query({ ...turn, socketPath: host.path }));
+    assert.deepEqual(took(), ['send', 'send', 'send']);
+
+    assert.equal((await session.run({ ...turn, permissionMode: 'plan' })).ok, true);
+    await drain(query({ ...turn, permissionMode: 'bypassPermissions', socketPath: host.path }));
+    assert.deepEqual(took(), ['reconnect', 'set:plan', 'send', 'reconnect', 'set:bypassPermissions', 'send']);
+
+    for (const removed of ['default', 'acceptEdits']) {
+      await assert.rejects(session.run({ ...turn, permissionMode: removed }), /Unknown permissionMode/);
+    }
+    assert.deepEqual(took(), []);
+
+    // A mode that could not be saved: the prompt is not sent.
+    saving = { error: 'disk full' };
+    await assert.rejects(session.run({ ...turn, permissionMode: 'plan' }), error => error.code === 'REMOTE' && error.detail === 'disk full');
+    assert.deepEqual(took(), ['reconnect', 'set:plan']);
+    connecting = { status: 'error', message: 'cannot resume' };
+    await assert.rejects(session.run({ ...turn, permissionMode: 'plan' }), /cannot resume/);
+    assert.deepEqual(took(), ['reconnect']);
+  } finally { session.dispose(); host.close(); }
+});
+
+test('create sends every daemon param and the normalized agent spec; serves client tools fail-closed @os-unix', async () => {
   const replies = [];
+  let resolveReplies;
+  const twoReplies = new Promise((r) => { resolveReplies = r; });
   let created;
   let raw;
   let subscribed;
@@ -412,13 +501,17 @@ test('create sends every daemon param and the normalized agent spec; serves clie
     'create-thread': params => { created = params; return { success: true, sessionId: 's9' }; },
     's9:set-session-mcp-servers': params => { mcp = params; return { success: true }; },
     '__hooks.subscribe': (params, ctx) => { raw = ctx.raw; subscribed = params; return { subscriptionId: 'hs-9' }; },
-    '__hooks.reply': params => { replies.push(params); return { ok: true }; },
+    '__hooks.reply': params => {
+      replies.push(params);
+      if (replies.length >= 2) resolveReplies();
+      return { ok: true };
+    },
   });
   const session = await CtenoSession.open({ socketPath: host.path });
   try {
     const id = await session.create({
       model: 'm1', title: 't', permissionMode: 'bypassPermissions', agentType: 'worker',
-      reasoningEffort: 'high', initialGoal: { objective: 'g', tokenBudget: 10 }, mcpServers: ['amap'],
+      reasoningEffort: 'high', mcpServers: ['amap'],
       spec: {
         systemPrompt: 'You are a guide.',
         tools: { allow: ['websearch'] },
@@ -439,7 +532,6 @@ test('create sends every daemon param and the normalized agent spec; serves clie
     assert.equal(created.modelId, 'm1');
     assert.equal(created.agent, 'worker');
     assert.equal(created.reasoningEffort, 'high');
-    assert.deepEqual(created.initialGoal, { objective: 'g', tokenBudget: 10 });
     assert.deepEqual(created.sdk.systemPrompt, { mode: 'replace', text: 'You are a guide.' });
     assert.equal(created.sdk.clientTools[0].handler, undefined, 'handlers never cross the wire');
     assert.equal(created.sdk.clientTools[0].name, 'search_poi');
@@ -453,13 +545,13 @@ test('create sends every daemon param and the normalized agent spec; serves clie
     } });
     call('c1', 'noodles');
     call('c2', 'boom');
-    for (let i = 0; i < 50 && replies.length < 2; i += 1) await new Promise(r => setTimeout(r, 10));
+    await twoReplies;
     assert.deepEqual(replies.find(r => r.callId === 'c1').outcome, { updatedOutput: { hits: ['noodles', 'u1'] } });
     assert.deepEqual(replies.find(r => r.callId === 'c2').outcome, { continue: false, reason: 'upstream down' });
   } finally { session.dispose(); host.close(); }
 });
 
-test('create surfaces an invalid spec as REMOTE and abort targets the session scope', async () => {
+test('create surfaces an invalid spec as REMOTE and abort targets the session scope @os-unix', async () => {
   let aborted = false;
   const host = await startFakeHost({
     '__rpc.hello': () => ({ capabilities: ['hooks-subscribe-v1', 'sdk-session-spec-v1'] }),
@@ -468,14 +560,14 @@ test('create surfaces an invalid spec as REMOTE and abort targets the session sc
   });
   const session = await CtenoSession.open({ socketPath: host.path });
   try {
-    await assert.rejects(session.create({ spec: { systemPrompt: 'x' } }), error =>
+    await assert.rejects(session.create({ permissionMode: 'plan', spec: { systemPrompt: 'x' } }), error =>
       error.code === 'REMOTE' && /sytemPrompt/.test(error.message));
     await session.abort('s1');
     assert.equal(aborted, true);
   } finally { session.dispose(); host.close(); }
 });
 
-test('run collects the final text and parses structured output', async () => {
+test('run collects the final text and parses structured output @os-unix', async () => {
   const host = await startFakeHost({
     'send-thread-message': async (params, { push }) => {
       push('local-session:message-appended', { sessionId: 's1', message: { id: 'm1', role: 'assistant', text: '{"answer":42}' } });
@@ -494,7 +586,7 @@ const acpError = (message, errorCode) => JSON.stringify({
   role: 'agent', content: { type: 'acp', provider: 'cteno', data: { type: 'error', message, recoverable: true, errorCode } },
 });
 
-test('run reports a waited turn failure with the original text and kind', async () => {
+test('run reports a waited turn failure with the original text and kind @os-unix', async () => {
   const host = await startFakeHost({
     'send-thread-message': () => ({
       success: false, waited: true, errorKind: 'E_AUTH',
@@ -510,7 +602,7 @@ test('run reports a waited turn failure with the original text and kind', async 
   } finally { session.dispose(); host.close(); }
 });
 
-test('run fails a turn that only produced an error frame even when an old daemon said success', async () => {
+test('run fails a turn that only produced an error frame even when an old daemon said success @os-unix', async () => {
   const host = await startFakeHost({
     'send-thread-message': async (_params, { push }) => {
       push('local-session:message-appended', { sessionId: 's1', message: { id: 'u1', role: 'user', text: 'q' } });
@@ -533,7 +625,7 @@ test('run fails a turn that only produced an error frame even when an old daemon
   } finally { session.dispose(); host.close(); }
 });
 
-test('an error frame followed by a real answer is still a success (recovered turn)', async () => {
+test('an error frame followed by a real answer is still a success (recovered turn) @os-unix', async () => {
   const host = await startFakeHost({
     'send-thread-message': async (_params, { push }) => {
       push('local-session:message-appended', {

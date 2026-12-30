@@ -128,7 +128,7 @@ class SessionTest(unittest.TestCase):
                         raise RuntimeError("upstream down")
                     return {"hits": [args["q"], ctx.tenant.user_id]}
 
-                sid = await client.create(model="m", reasoning_effort="high", spec=AgentSpec(
+                sid = await client.create(permission_mode="plan", model="m", reasoning_effort="high", spec=AgentSpec(
                     system_prompt="guide", client_tools=[ClientTool("search", handler=search)],
                     tenant=TenantRef("acme", "u1")))
                 self.assertEqual(sid, "s1")
@@ -161,7 +161,7 @@ class SessionTest(unittest.TestCase):
             try:
                 client = await CtenoSession.open(host.path)
                 with self.assertRaises(SdkError) as raised:
-                    await client.create(spec=AgentSpec(system_prompt="x"))
+                    await client.create(permission_mode="plan", spec=AgentSpec(system_prompt="x"))
                 self.assertEqual(raised.exception.code, "REMOTE")
                 self.assertIn("unknown sdk spec field", str(raised.exception))
                 client.close()
@@ -179,11 +179,58 @@ class SessionTest(unittest.TestCase):
             try:
                 client = await CtenoSession.open(host.path)
                 with self.assertRaises(SdkError) as raised:
-                    await client.create(spec=AgentSpec(system_prompt="x"))
+                    await client.create(permission_mode="plan", spec=AgentSpec(system_prompt="x"))
                 self.assertEqual(raised.exception.code, "PROTOCOL")
                 self.assertIn("sdk-session-spec-v1", str(raised.exception))
                 self.assertIn("2.10.10", str(raised.exception))
                 self.assertEqual(created, [])
+                client.close()
+            finally:
+                await host.close()
+        run(scenario())
+
+    def test_removed_can_use_tool_is_refused(self):
+        async def scenario():
+            seen = []
+            host = await FakeHost({"send-thread-message": lambda p, s: seen.append(p) or {"success": True}}).start()
+            try:
+                client = await CtenoSession.open(host.path)
+                for callback in (lambda request: False, None):
+                    with self.assertRaisesRegex(TypeError, "can_use_tool was removed.*Migration.*CHANGELOG"):
+                        await client.run("s1", "x", can_use_tool=callback)
+                    with self.assertRaisesRegex(TypeError, "can_use_tool was removed"):
+                        await client.run("s1", "x", 600.0, callback)
+                self.assertEqual(seen, [])
+                client.close()
+            finally:
+                await host.close()
+        run(scenario())
+
+    def test_session_is_continued_as_it_is_or_under_the_mode_that_is_passed(self):
+        async def scenario():
+            calls = []
+            state = {"connected": {"status": "reconnected"}}
+            host = await FakeHost({
+                "reconnect-session": lambda p, s: calls.append("reconnect") or state["connected"],
+                "s1:set-permission-mode": lambda p, s: calls.append("set:" + p["mode"]) or {"status": "ok"},
+                "send-thread-message": lambda p, s: calls.append("send") or {"success": True},
+                "get-session-messages": lambda p, s: {"messages": []},
+            }).start()
+            try:
+                client = await CtenoSession.open(host.path)
+                # Nothing is asked of the host first.
+                await client.run("s1", "x")
+                await client.run("s1", "x", permission_mode="plan")
+                self.assertEqual(calls, ["send", "reconnect", "set:plan", "send"])
+                del calls[:]
+                for removed in ("default", "acceptEdits"):
+                    with self.assertRaisesRegex(ValueError, "use one of: bypassPermissions, plan"):
+                        await client.run("s1", "x", permission_mode=removed)
+                self.assertEqual(calls, [])
+                state["connected"] = {"status": "error", "message": "cannot resume"}
+                with self.assertRaisesRegex(SdkError, "cannot resume"):
+                    await client.run("s1", "x", permission_mode="plan")
+                self.assertEqual(calls, ["reconnect"])
                 client.close()
             finally:
                 await host.close()
@@ -195,8 +242,15 @@ class SessionTest(unittest.TestCase):
             host = await FakeHost({"create-thread": lambda p, s: seen.append(p) or {"success": True, "sessionId": "s1"}}).start()
             try:
                 client = await CtenoSession.open(host.path)
-                await client.create(cwd=".")
+                for mode in (None, "default", "acceptEdits"):
+                    with self.assertRaisesRegex(ValueError, "use one of: bypassPermissions, plan"):
+                        await client.create(cwd=".", permission_mode=mode)
+                self.assertEqual(seen, [])
+                await client.create(cwd=".", permission_mode="plan")
                 self.assertEqual(seen[-1]["workdir"], os.getcwd())
+                self.assertEqual(seen[-1]["permissionMode"], "plan")
+                await client.create(cwd=".", permission_mode="bypassPermissions")
+                self.assertEqual(seen[-1]["permissionMode"], "bypassPermissions")
                 client.close()
             finally:
                 await host.close()

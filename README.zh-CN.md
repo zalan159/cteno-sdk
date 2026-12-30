@@ -16,7 +16,7 @@
 | `@cteno/sdk` | Node.js ≥ 20（ESM，自带 TypeScript 类型） | [`js/`](js/) |
 | `cteno-sdk`（`import cteno_sdk`） | Python ≥ 3.9，只依赖标准库 | [`python/`](python/) |
 
-> **当前状态：**npm 与 PyPI 已发布 2.10.15（内置 Cteno 2.10.15）。2.10.13 是唯一一次单独发布的 SDK 版本，内置的是 2.10.12 的 daemon；从 2.10.14 起 SDK 版本号与 Cteno 一致。
+> **当前状态：**npm 与 PyPI 已发布 2.15.1（内置 Cteno 2.15.1）。2.10.13 是唯一一次单独发布的 SDK 版本，内置的是 2.10.12 的 daemon；从 2.10.14 起 SDK 版本号与 Cteno 一致。
 
 ## 前置条件
 
@@ -69,7 +69,7 @@ await cteno.configureModel({
 });
 cteno.dispose();
 
-for await (const m of query({ prompt: 'Reply with exactly: hello from Cteno', cwd: '.' })) {
+for await (const m of query({ prompt: 'Reply with exactly: hello from Cteno', cwd: '.', permissionMode: 'bypassPermissions' })) {
   if (m.type === 'assistant' && (m.kind === undefined || m.kind === 'message')) console.log(m.text);
   if (m.type === 'result') console.log(m.ok ? '[done]' : `[failed] ${m.error}`);
 }
@@ -91,7 +91,7 @@ async def main():
     async with await CtenoSession.open() as cteno:
         await cteno.configure_model(base_url="https://api.openai.com/v1", model="gpt-4.1-mini",
                                     api_key=os.environ["OPENAI_API_KEY"])
-        sid = await cteno.create(cwd=".")
+        sid = await cteno.create(cwd=".", permission_mode="bypassPermissions")
         result = await cteno.run(sid, "Reply with exactly: hello from Cteno")
         print(result.text if result.ok else result.error)
         await cteno.close_session(sid)
@@ -118,26 +118,30 @@ Anthropic 或 Gemini 风格的接口，传 `apiFormat: 'anthropic'` / `'gemini'`
 
 流里的 `assistant` 帧除了正文，还有 thinking、工具调用等结构化帧（`kind` 有值）。只打印 `kind` 为空或 `'message'` 的帧，就只看到正文。
 
-## 权限：哪些操作不用批准
+## 权限：会话能做什么
 
-SDK 是无人值守运行的，所以它从不等人：
+每个会话都必须指定 `permissionMode`（Python 是 `permission_mode`）。它没有默认值，漏传或传别的值都会报错，并列出这两个可用值：
 
-- **只读工具**（读文件、搜索、列目录）自动执行。
-- **其他工具**（shell 命令、改文件、联网、浏览器等）都需要批准。没有批准方时，SDK **立即拒绝**，
-  并告诉模型原因，这一轮会正常结束，不会卡住。
-- 想自己决定，就传 **`canUseTool`**（Python 是 `can_use_tool`）：
+- **`bypassPermissions`**：工具直接执行，不询问。只在提示词和工作目录都由你控制时使用。
+- **`plan`**：不执行任何内置工具，包括读文件。模型只能用文字回答，或调用你自己的客户端工具。
+
+SDK 从不等人。想限制 `bypassPermissions` 会话的能力，就列出允许用的内置工具：
 
 ```js
-const result = await session.run({
-  sessionId: id,
-  prompt: '新建 notes.txt，写上今天的日期',
-  canUseTool: req => req.toolName === 'Bash' ? { allow: true } : { allow: false, reason: '我的应用不允许' },
+const id = await session.create({
+  cwd: '.',
+  permissionMode: 'bypassPermissions',
+  spec: { tools: { allow: ['read', 'grep', 'glob'] } },   // 只读
 });
 ```
 
-  被放行的调用会执行，这一轮接着往下跑；`run()` / `send()` 要等整轮（包括批准之后的部分）结束才返回。
-- 也可以给会话设**权限模式**：`create({ permissionMode })`，可选 `acceptEdits`（允许改文件，其他工具仍走 `canUseTool`）、
-  `plan`（不做任何改动）、`bypassPermissions`（全部放行，只在你完全掌控提示词和工作目录时使用）。
+想逐次判断，就把这个操作做成客户端工具，在你的 handler 里检查参数。`PreToolUse` hook 也能拦截调用，
+但 handler 抛错或超时的时候工具会照常执行，不要把它当作安全边界。
+
+存过旧模式（`default`、`acceptEdits`）的会话会按 `bypassPermissions` 继续，以前会被拒绝的工具会直接执行。
+想改已有会话的模式，就在 `send()` 或 `run()` 里传 `permissionMode`；SDK 先保存模式，再发送提示词。
+
+从带 `canUseTool` / `can_use_tool` 的版本升级，见 [CHANGELOG](CHANGELOG.md)。
 
 ## 常见任务
 
@@ -204,7 +208,8 @@ pip install ./python && python examples/python/quickstart.py
 | `daemon home too long: socket path … is N bytes, max M`（`CONFIG`） | daemon 的 Unix socket 在 `<home>/run/host.host.sock`，系统限制路径长度（macOS 103 字节、Linux 107 字节）。换一个更短的 `home` / `CTENO_SDK_HOME`。这个错误在启动任何进程之前就会报出。 |
 | `configureModel()` 拒绝 `baseUrl` | 错误信息里有实际将请求的 URL。按上面的表格填含版本号的 API 根地址。 |
 | `result.ok` 为 false，报模型、鉴权或额度错误 | `error` 是厂商的原始回复，并写明实际请求的 URL。检查 `baseUrl`、`model`、`apiKey`、`apiFormat`，再调一次 `configureModel()`（相同 `id` 会覆盖）。`listProfiles()` 能看到已配置的。 |
-| 工具调用被拒绝："No approver is attached …" | 非只读工具默认就是这样。传 `canUseTool`，或选一个 `permissionMode`（见[权限](#权限哪些操作不用批准)）。 |
+| `permissionMode is required` / `Unknown permissionMode` | 传 `bypassPermissions` 或 `plan`（见[权限](#权限会话能做什么)）。 |
+| 工具调用被拒绝："Plan mode: …" | 会话用的是 `plan`，不执行内置工具。要执行就用 `bypassPermissions` 创建。 |
 | socket 上报 `EACCES` / permission denied | 这个目录的 daemon 是别的系统用户启动的。换成同一个用户，或用你自己的 `CTENO_SDK_HOME`。 |
 | 在 Cteno 桌面 App 里看不到 SDK 建的会话 | SDK 用的是自己的 daemon，会话不在 App 里。想用 App 的 daemon，就传 App 的 `socketPath`。 |
 | 运行示例时报 `Cannot find package '@cteno/sdk'` | 在 `examples/node` 里先 `npm install` 再运行，或把示例复制到你自己的项目里。 |
@@ -214,6 +219,7 @@ pip install ./python && python examples/python/quickstart.py
 
 | SDK | 自带 daemon | 有自带 daemon 的平台 |
 |---|---|---|
+| 2.15.1 | Cteno 2.15.1 | macOS arm64 / x64、Linux x64（glibc ≥ 2.34）、Windows x64 |
 | 2.10.19 | Cteno 2.10.19 | macOS arm64 / x64、Linux x64（glibc ≥ 2.34）、Windows x64 |
 | 2.10.18 | Cteno 2.10.18 | macOS arm64 / x64、Linux x64（glibc ≥ 2.34）、Windows x64 |
 | 2.10.17 | Cteno 2.10.17 | macOS arm64 / x64、Linux x64（glibc ≥ 2.34）、Windows x64 |

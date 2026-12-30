@@ -7,6 +7,30 @@ the version of the Cteno daemon it bundles; see the compatibility table in the R
 
 ## [Unreleased]
 
+## [2.15.1] - 2026-12-30
+
+Bundles the Cteno 2.15.1 daemon. The previous published version is 2.11.13.
+
+### Breaking
+- `permissionMode` (`permission_mode` in Python) is required when a session is created. It accepts only
+  `bypassPermissions` and `plan`; a missing or unknown value raises an error before anything is sent.
+- Removed the `default` and `acceptEdits` modes, and the `canUseTool` / `can_use_tool` callback.
+  Passing the callback now raises an error, in plain JavaScript too; it is never ignored.
+- Sessions saved with `default` or `acceptEdits` become `bypassPermissions` when the bundled daemon upgrades:
+  continuing one runs tools that used to be denied, and nothing warns you. If you relied on the denial, continue
+  it with `permissionMode: 'plan'`, or create a new session with `tools.allow`.
+- `send()`, `run()` and `query()` accept an optional `permissionMode` for an existing session (`permission_mode` on
+  `run()` in Python). It is saved before the prompt is sent.
+- An older SDK that connects to an upgraded daemon cannot create sessions unless it passes one of the two modes,
+  because it sends `default` when the option is left out.
+
+### Migration
+- No mode, no callback (only read-only tools ran): `bypassPermissions` plus `tools.allow: ['read', 'grep', 'glob']`.
+- `canUseTool` that approved by tool name: `bypassPermissions` plus those names in `tools.allow`. Use the built-in
+  names (`shell`, `read`, `write`), not the display names the callback received (`Bash`).
+- `canUseTool` that inspected arguments: a client tool that checks them in your handler.
+- `acceptEdits`: `bypassPermissions` plus a `tools.allow` list without `shell`.
+
 ## [2.10.19] - 2026-11-02
 
 Bundles the Cteno 2.10.19 daemon. No SDK API changes.

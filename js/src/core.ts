@@ -2,7 +2,7 @@
  * Core SDK surface: the shape a developer actually wants.
  *
  *     import { query } from '@cteno/sdk/core';
- *     for await (const message of query({ prompt: 'hi', cwd: './src' })) {
+ *     for await (const message of query({ prompt: 'hi', cwd: './src', permissionMode: 'bypassPermissions' })) {
  *       if (message.type === 'assistant') console.log(message.text);
  *     }
  *
@@ -94,48 +94,54 @@ export type CtenoMessage = UserMessage | AssistantMessage | ResultMessage | Stat
  * ------------------------------------------------------------------ */
 
 /**
- * How the agent handles a tool it is not pre-authorised to run.
+ * What a session may do. Required: there is no default.
  *
- * Read-only tools (read, grep, glob, …) never ask. For everything else the
- * daemon raises an approval request, and there is no Cteno app attached to
- * the SDK's daemon to answer it. The SDK therefore answers it for you:
- * {@link CanUseTool} if you pass one, otherwise it DENIES the request at once
- * and the model is told why. A turn never stalls waiting for a human.
+ * - `bypassPermissions` — tools run without asking. Only for a prompt and
+ *   working directory you control.
+ * - `plan` — no built-in tool runs, not even file reads; the model answers in
+ *   text and may call your own client tools.
  *
- * - `default` — every non-read-only tool goes through the approval above.
- * - `acceptEdits` — file edits run; other tools go through approval.
- * - `bypassPermissions` — nothing asks. Only for a prompt and working
- *   directory you control.
- * - `plan` — no mutations at all; the agent plans instead of acting.
+ * To narrow a `bypassPermissions` session, use `spec.tools.allow` / `deny`.
  */
-export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
+export type PermissionMode = 'bypassPermissions' | 'plan';
 
-/** One approval request, as the daemon raised it. */
-export interface PermissionRequest {
-  sessionId: string;
-  /** Request id; also the tool call id. */
-  id: string;
-  toolName: string;
-  /** The tool input (may be truncated by the daemon for very large inputs). */
-  input: unknown;
-  description?: string;
+export const PERMISSION_MODES: readonly PermissionMode[] = ['bypassPermissions', 'plan'];
+
+function requirePermissionMode(value: unknown): PermissionMode {
+  const mode = PERMISSION_MODES.find(known => known === value);
+  if (mode) return mode;
+  const problem = value === undefined ? 'permissionMode is required' : `Unknown permissionMode ${JSON.stringify(value)}`;
+  throw new TypeError(`${problem}; use one of: ${PERMISSION_MODES.join(', ')}`);
 }
 
-/** Your answer. `allow: false` may carry a `reason` the model reads. */
-export type PermissionAnswer = { allow: true } | { allow: false; reason?: string };
+const CAN_USE_TOOL_REMOVED = 'canUseTool was removed: tools are no longer approved per call. '
+  + 'Limit the session with permissionMode and spec.tools.allow, or check arguments in a client tool; '
+  + 'see "Migration" in cteno-sdk CHANGELOG.md';
 
-/**
- * Decide an approval request. Throwing, or not answering within the daemon's
- * approval timeout, denies it.
- */
-export type CanUseTool = (request: PermissionRequest) => PermissionAnswer | Promise<PermissionAnswer>;
+/** Ignoring a caller's approval callback would run the tools it meant to refuse. */
+function rejectCanUseTool(options: object): void {
+  if ('canUseTool' in options) throw new TypeError(CAN_USE_TOOL_REMOVED);
+}
 
-/** The answer when no {@link CanUseTool} is set. */
-export const NO_APPROVER_REASON =
-  'No approver is attached to this SDK session, so tools that need approval are denied. ' +
-  'The developer can allow them with permissionMode or a canUseTool callback.';
+/** What `send()` and `run()` take. */
+export interface SendOptions {
+  sessionId: string;
+  prompt: string;
+  /**
+   * Save this mode for the session before sending. Leave it out to keep the
+   * session's mode; one saved under the removed `default` or `acceptEdits`
+   * has become `bypassPermissions`.
+   */
+  permissionMode?: PermissionMode;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Removed; passing it is an error. */
+  canUseTool?: never;
+}
 
 export interface QueryOptions {
+  /** Removed; passing it is an error. */
+  canUseTool?: never;
   /** The prompt to send. */
   prompt: string;
   /** Working directory for the session. Defaults to the host's `~`. */
@@ -145,13 +151,10 @@ export interface QueryOptions {
   /** Model/profile id, as listed by `listProfiles()`. Host default if unset. */
   model?: string;
   /**
-   * How to handle tools that need approval. Only applies when `query` creates
-   * the session. See {@link PermissionMode}: without `canUseTool` such tools
-   * are denied immediately rather than stalling.
+   * What the session may do. Required when `query` creates the session; with
+   * `sessionId` it works as in {@link SendOptions}. See {@link PermissionMode}.
    */
   permissionMode?: PermissionMode;
-  /** Approve or deny tool calls that need approval. See {@link CanUseTool}. */
-  canUseTool?: CanUseTool;
   /** Session title. Only used when creating a new session. */
   title?: string;
   /**
@@ -188,6 +191,7 @@ export interface QueryOptions {
  * is exactly the same guarantee `ctrl-C` on a CLI gives you.
  */
 export async function* query(options: QueryOptions): AsyncGenerator<CtenoMessage, void, void> {
+  rejectCanUseTool(options);
   const session = await CtenoSession.open({
     socketPath: options.socketPath,
     daemon: options.daemon,
@@ -202,7 +206,7 @@ export async function* query(options: QueryOptions): AsyncGenerator<CtenoMessage
         cwd: options.cwd,
         model: options.model,
         title: options.title,
-        permissionMode: options.permissionMode,
+        permissionMode: requirePermissionMode(options.permissionMode),
         spec: options.agent,
         signal: options.signal,
       });
@@ -210,9 +214,10 @@ export async function* query(options: QueryOptions): AsyncGenerator<CtenoMessage
     yield* session.send({
       sessionId,
       prompt: options.prompt,
+      // `create` has already saved it for a session made here.
+      permissionMode: createdHere ? undefined : options.permissionMode,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
-      canUseTool: options.canUseTool,
     });
   } finally {
     if (shouldClose && sessionId) {
@@ -383,21 +388,17 @@ export class CtenoSession {
    * that carry a `handler` are served by THIS connection for the session's
    * lifetime on it; keep the `CtenoSession` open while the session runs.
    */
-  async create(options: CreateOptions = {}): Promise<string> {
+  async create(options: CreateOptions): Promise<string> {
+    rejectCanUseTool(options);
     const params: Record<string, JsonValue> = { ...(options.extraParams ?? {}) };
     // The daemon resolves a relative path against ITS working directory, not
     // ours, so make it absolute here: `cwd: '.'` means the caller's directory.
     if (options.cwd) params.workdir = resolvePath(options.cwd);
     if (options.model) params.modelId = options.model;
     if (options.title) params.title = options.title;
-    if (options.permissionMode) params.permissionMode = options.permissionMode;
+    params.permissionMode = requirePermissionMode(options.permissionMode);
     if (options.agentType) params.agent = options.agentType;
     if (options.reasoningEffort) params.reasoningEffort = options.reasoningEffort;
-    if (options.initialGoal) {
-      params.initialGoal = options.initialGoal.tokenBudget === undefined
-        ? { objective: options.initialGoal.objective }
-        : { objective: options.initialGoal.objective, tokenBudget: options.initialGoal.tokenBudget };
-    }
     if (options.avatarId) params.avatarId = options.avatarId;
     if (options.description) params.description = options.description;
     if (options.lineage) {
@@ -489,7 +490,7 @@ export class CtenoSession {
    * (the `final_result` tool input, parsed) or a terminal tool returned JSON;
    * `text` is the final assistant text.
    */
-  async run(options: { sessionId: string; prompt: string; signal?: AbortSignal; timeoutMs?: number; canUseTool?: CanUseTool }): Promise<RunResult> {
+  async run(options: SendOptions): Promise<RunResult> {
     const messages: CtenoMessage[] = [];
     let ok = false;
     let error: string | undefined;
@@ -543,20 +544,28 @@ export class CtenoSession {
     return result;
   }
 
+  /** The daemon answers only after the mode is saved, so the prompt that follows runs under it. */
+  private async setPermissionMode(sessionId: string, given: PermissionMode, signal?: AbortSignal): Promise<void> {
+    const mode = requirePermissionMode(given);
+    // The setter exists only while the session is connected.
+    const connected = await this.call('reconnect-session', { sessionId }, { signal, quiet: true });
+    if (!object(connected) || connected.status === 'error') {
+      throw new SdkError('REMOTE', String((object(connected) && connected.message) || 'reconnect-session failed'), connected);
+    }
+    await this.transport.request(`${sessionId}:set-permission-mode`, { mode }, { signal });
+  }
+
   /**
    * Send one prompt and stream the turn.
    *
    * Subscribes to host notifications BEFORE dispatching, so no frame emitted
    * between dispatch and subscription is lost.
    */
-  async *send(options: {
-    sessionId: string; prompt: string;
-    signal?: AbortSignal; timeoutMs?: number;
-    /** Decide tool approvals. Without it, approvals are denied at once. */
-    canUseTool?: CanUseTool;
-  }): AsyncGenerator<CtenoMessage, void, void> {
+  async *send(options: SendOptions): AsyncGenerator<CtenoMessage, void, void> {
+    rejectCanUseTool(options);
     const { sessionId, prompt } = options;
     if (!sessionId) throw new TypeError('sessionId is required');
+    if (options.permissionMode !== undefined) await this.setPermissionMode(sessionId, options.permissionMode, options.signal);
 
     const queue: CtenoMessage[] = [];
     let notify: (() => void) | null = null;
@@ -577,38 +586,6 @@ export class CtenoSession {
       else if (message.type === 'assistant' && (message.kind === undefined || message.kind === 'message') && message.text) seen.answered = true;
       push(message);
     });
-    // A parked approval ends the daemon's turn early and resumes it in a new
-    // turn once answered; the caller's turn is over only when that resumed
-    // turn is too. `parked` counts answered parks whose resume has not ended.
-    // The host refuses to resume while the parking turn is still running, so
-    // card answers are held until the session is idle (`busy` false).
-    const gate = {
-      parked: 0, replied: false, ok: true, error: undefined as string | undefined,
-      errorKind: undefined as string | undefined, busy: true, held: [] as Array<() => void>,
-    };
-    const settle = () => {
-      if (gate.replied && gate.parked === 0) {
-        gate.replied = false;
-        if (gate.ok && seen.error && !seen.answered) {
-          gate.ok = false; gate.error = seen.error.message; gate.errorKind = seen.error.code;
-        }
-        push(gate.ok
-          ? { type: 'result', sessionId, ok: true }
-          : { type: 'result', sessionId, ok: false, error: gate.error, ...(gate.errorKind ? { errorKind: gate.errorKind } : {}) });
-      }
-    };
-    const flush = () => {
-      if (gate.busy) return;
-      const held = gate.held.splice(0);
-      for (const answer of held) answer();
-    };
-    const unapprove = this.answerPermissions(sessionId, options.canUseTool, {
-      parked: () => { gate.parked += 1; },
-      // The resumed turn ends with `task_complete` id `confirmation:<cardId>`.
-      resumed: () => { if (gate.parked > 0) { gate.parked -= 1; settle(); notify?.(); } },
-      whenIdle: answer => { gate.held.push(answer); flush(); },
-      alive: thinking => { gate.busy = thinking; flush(); },
-    });
     try {
       await this.subscribe(options);
       // `wait: true` makes the host hold the reply until the turn completes,
@@ -618,19 +595,21 @@ export class CtenoSession {
         sessionId, message: prompt, wait: true,
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 600_000 })
         .then(result => {
+          let error: string | undefined;
+          let errorKind: string | undefined;
           if (object(result) && result.success === false) {
-            gate.ok = false; gate.error = String(result.error ?? 'send failed');
-            if (typeof result.errorKind === 'string') gate.errorKind = result.errorKind;
+            error = String(result.error ?? 'send failed');
+            if (typeof result.errorKind === 'string') errorKind = result.errorKind;
+          } else if (seen.error && !seen.answered) {
+            error = seen.error.message;
+            errorKind = seen.error.code;
           }
-          gate.replied = true;
-          gate.busy = false;
-          settle();
-          flush();
+          push(error === undefined
+            ? { type: 'result', sessionId, ok: true }
+            : { type: 'result', sessionId, ok: false, error, ...(errorKind ? { errorKind } : {}) });
         })
         .catch(error => { failure = error; })
         .finally(() => { finished = true; notify?.(); });
-      // Bounds the wait for a resumed (post-approval) turn as well.
-      const deadline = Date.now() + (options.timeoutMs ?? 600_000);
 
       while (true) {
         while (queue.length > 0) {
@@ -638,20 +617,13 @@ export class CtenoSession {
           yield message;
           if (message.type === 'result') { await turn; return; }
         }
-        if (finished && (failure || gate.parked === 0)) break;
-        if (Date.now() > deadline) {
-          throw new SdkError('TIMEOUT', 'Turn did not finish after a tool approval; host execution may continue');
-        }
-        await new Promise<void>(resolve => {
-          notify = resolve;
-          if (finished) setTimeout(resolve, 500);
-        });
+        if (finished) break;
+        await new Promise<void>(resolve => { notify = resolve; });
         notify = null;
       }
       await turn;
       if (failure) throw failure;
     } finally {
-      unapprove();
       unsubscribe();
     }
   }
@@ -859,57 +831,6 @@ export class CtenoSession {
     this.subscribed = true;
   }
 
-  /**
-   * Answer the daemon's approval requests for one session.
-   *
-   * The daemon publishes each request as an ACP `permission-request` frame
-   * on the session and waits on `<sessionId>:permission`. With no approver
-   * UI attached, the SDK is the only party that can answer, so it always
-   * does: `canUseTool`'s verdict, or a denial with a reason the model reads.
-   */
-  private answerPermissions(
-    sessionId: string,
-    canUseTool: CanUseTool | undefined,
-    hooks: { parked: () => void; resumed: () => void; whenIdle: (answer: () => void) => void; alive: (thinking: boolean) => void },
-  ): () => void {
-    const answered = new Set<string>();
-    const calls = new Map<string, { name: string; input: unknown }>();
-    return this.transport.onNotification(event => {
-      if (event.method !== 'local-session-event' || !object(event.params)) return;
-      const payload = event.params.payload;
-      if (!object(payload) || payload.sessionId !== sessionId) return;
-      if (event.params.channel === 'local-session:alive') { hooks.alive(payload.thinking === true); return; }
-      if (event.params.channel !== 'local-session:message-appended' || !object(payload.message)) return;
-      const resumedCard = resumedCardOf(payload.message);
-      if (resumedCard && answered.has(resumedCard)) { hooks.resumed(); return; }
-      const request = permissionRequestOf(payload.message, sessionId, calls);
-      if (!request || answered.has(request.id)) return;
-      answered.add(request.id);
-      if (request.via === 'card') hooks.parked();
-      void (async () => {
-        let answer: PermissionAnswer;
-        try {
-          answer = canUseTool ? await canUseTool(request) : { allow: false, reason: NO_APPROVER_REASON };
-        } catch (error) {
-          answer = { allow: false, reason: `canUseTool threw: ${error instanceof Error ? error.message : String(error)}` };
-        }
-        const reason = answer.allow ? undefined : (answer.reason ?? 'Denied by the SDK client');
-        try {
-          if (request.via === 'card') {
-            const params: Record<string, JsonValue> = { cardId: request.id, choiceIds: [answer.allow ? 'allow_once' : 'deny'], actor: 'sdk' };
-            if (reason) params.note = reason;
-            await new Promise<void>(resolve => hooks.whenIdle(resolve));
-            await this.call('card-answer', params, { quiet: true });
-          } else {
-            await this.transport.request(`${sessionId}:permission`, answer.allow
-              ? { id: request.id, approved: true }
-              : { id: request.id, approved: false, decision: 'denied', reason: reason as string });
-          }
-        } catch { /* Request already settled (timeout/abort) or connection closed. */ }
-      })();
-    });
-  }
-
   /** Translate raw host notifications into typed messages for one session. */
   private onSessionEvent(sessionId: string, emit: (message: CtenoMessage) => void): () => void {
     return this.transport.onNotification(event => {
@@ -1060,14 +981,15 @@ export interface AgentSpec {
 }
 
 export interface CreateOptions extends CallOptions {
+  /** Removed; passing it is an error. */
+  canUseTool?: never;
   cwd?: string;
   model?: string;
   title?: string;
-  permissionMode?: PermissionMode;
+  permissionMode: PermissionMode;
   /** Agent identity (`worker`, `browser`, a custom agent id). */
   agentType?: string;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | (string & {});
-  initialGoal?: { objective: string; tokenBudget?: number };
   /** MCP server ids (or tool prefixes) this session loads; `[]` = none. */
   mcpServers?: string[];
   avatarId?: string;
@@ -1131,57 +1053,6 @@ export interface ModelConfig {
   contextWindowTokens?: number;
   /** Make it the default for new sessions. Default true. */
   makeDefault?: boolean;
-}
-
-/** Card id whose resumed (post-answer) turn this row completes, if any. */
-export function resumedCardOf(entry: Record<string, unknown>): string | null {
-  if (typeof entry.text !== 'string' || !entry.text.includes('confirmation:')) return null;
-  try {
-    const data = (JSON.parse(entry.text) as { content?: { data?: { type?: unknown; id?: unknown } } }).content?.data;
-    if (data?.type !== 'task_complete' || typeof data.id !== 'string' || !data.id.startsWith('confirmation:')) return null;
-    return data.id.slice('confirmation:'.length);
-  } catch { return null; }
-}
-
-/**
- * Extract an approval request from a stored message row, if it is one.
- *
- * Two daemon shapes: a parked call (a `tool-result` whose output is
- * `{permissionPending:true, cardId}`, answered with `card-answer`), and the
- * older in-turn `permission-request` frame (answered on `<session>:permission`).
- * `calls` remembers tool-call frames so a parked result can name its tool.
- */
-export function permissionRequestOf(
-  entry: Record<string, unknown>,
-  sessionId: string,
-  calls: Map<string, { name: string; input: unknown }> = new Map(),
-): (PermissionRequest & { via: 'card' | 'session' }) | null {
-  if (typeof entry.text !== 'string') return null;
-  let envelope: unknown;
-  try { envelope = JSON.parse(entry.text); } catch { return null; }
-  if (!object(envelope) || !object(envelope.content)) return null;
-  const data = envelope.content.data;
-  if (!object(data)) return null;
-  if (data.type === 'tool-call' && typeof data.callId === 'string') {
-    calls.set(data.callId, { name: String(data.name ?? ''), input: data.input });
-    return null;
-  }
-  if (data.type === 'tool-result' && typeof data.output === 'string') {
-    let output: unknown;
-    try { output = JSON.parse(data.output); } catch { return null; }
-    if (!object(output) || output.permissionPending !== true || typeof output.cardId !== 'string') return null;
-    const call = typeof data.callId === 'string' ? calls.get(data.callId) : undefined;
-    return { sessionId, id: output.cardId, toolName: call?.name ?? '', input: call?.input, via: 'card' };
-  }
-  if (data.type !== 'permission-request') return null;
-  const id = typeof data.permissionId === 'string' ? data.permissionId : '';
-  if (!id) return null;
-  return {
-    sessionId, id, via: 'session',
-    toolName: String(data.toolName ?? ''),
-    input: data.options,
-    description: typeof data.description === 'string' ? data.description : undefined,
-  };
 }
 
 export function specToWire(spec: AgentSpec): Record<string, JsonValue> {
@@ -1306,6 +1177,6 @@ function extractText(raw: string): string {
 
 export {
   ensureDaemon, stopDaemon, instanceLayout, defaultInstanceRoot, resolveDaemonBinary,
-  platformPackageName, isolatedPipeName,
-  type DaemonHandle, type DaemonOptions, type DaemonBinary, type InstanceLayout,
+  platformPackageName, isolatedPipeName, tenancyEnvironment,
+  type DaemonHandle, type DaemonOptions, type DaemonBinary, type InstanceLayout, type MultiUserTenancy,
 } from './daemon.js';

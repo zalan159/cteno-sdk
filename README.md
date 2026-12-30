@@ -20,7 +20,7 @@ unless you pass its socket path explicitly.
 
 Both packages use the same protocol and have the same shape.
 
-> **Status:** published on npm and PyPI as 2.10.15 (bundles Cteno 2.10.15). 2.10.13 was a
+> **Status:** published on npm and PyPI as 2.15.1 (bundles Cteno 2.15.1). 2.10.13 was a
 > one-off SDK-only release that bundled the 2.10.12 daemon; from 2.10.14 the SDK version is the
 > Cteno version.
 
@@ -29,7 +29,7 @@ Both packages use the same protocol and have the same shape.
 - [Requirements](#requirements)
 - [Install](#install)
 - [5-minute quickstart](#5-minute-quickstart)
-- [Permissions](#permissions-what-runs-without-asking)
+- [Permissions](#permissions-choose-what-a-session-may-do)
 - [Common tasks](#common-tasks)
 - [The bundled daemon](#the-bundled-daemon)
 - [Troubleshooting](#troubleshooting)
@@ -98,7 +98,7 @@ await cteno.configureModel({
 });
 cteno.dispose();
 
-for await (const m of query({ prompt: 'Reply with exactly: hello from Cteno', cwd: '.' })) {
+for await (const m of query({ prompt: 'Reply with exactly: hello from Cteno', cwd: '.', permissionMode: 'bypassPermissions' })) {
   if (m.type === 'assistant' && (m.kind === undefined || m.kind === 'message')) console.log(m.text);
   if (m.type === 'result') console.log(m.ok ? '[done]' : `[failed] ${m.error}`);
 }
@@ -120,7 +120,7 @@ async def main():
     async with await CtenoSession.open() as cteno:
         await cteno.configure_model(base_url="https://api.openai.com/v1", model="gpt-4.1-mini",
                                     api_key=os.environ["OPENAI_API_KEY"])
-        sid = await cteno.create(cwd=".")
+        sid = await cteno.create(cwd=".", permission_mode="bypassPermissions")
         result = await cteno.run(sid, "Reply with exactly: hello from Cteno")
         print(result.text if result.ok else result.error)
         await cteno.close_session(sid)
@@ -176,37 +176,42 @@ provider's original error text (with the requested URL, e.g.
 If you print every `assistant` frame without checking `kind`, you will also see
 raw JSON for thinking and tool frames. That is expected; filter on `kind`.
 
-## Permissions: what runs without asking
+## Permissions: choose what a session may do
 
-The SDK runs unattended, so it never waits for a person:
+Every session needs a `permissionMode` (`permission_mode` in Python). There is no
+default; leaving it out, or passing anything else, raises an error that lists the two values:
 
-- **Read-only tools** (reading files, searching, listing) run automatically.
-- **Every other tool** (shell commands, file edits, network, browser, …) needs
-  approval. Without an approver the SDK **denies it immediately** and the model is told
-  why, so the turn finishes instead of hanging.
-- Pass **`canUseTool`** (`can_use_tool` in Python) to decide yourself:
+- **`bypassPermissions`**: tools run without asking. Use it only with prompts and working
+  directories you control.
+- **`plan`**: no built-in tool runs, not even file reads. The model can only answer in
+  text and call your own client tools.
+
+The SDK never waits for a person. To limit what a `bypassPermissions` session can do,
+list the built-in tools it may use:
 
 ```js
-const result = await session.run({
-  sessionId: id,
-  prompt: 'Create notes.txt with today\'s date',
-  canUseTool: req => req.toolName === 'Bash' && !/rm\s/.test(JSON.stringify(req.input))
-    ? { allow: true }
-    : { allow: false, reason: 'not allowed by my app' },
+const id = await session.create({
+  cwd: '.',
+  permissionMode: 'bypassPermissions',
+  spec: { tools: { allow: ['read', 'grep', 'glob'] } },   // read-only
 });
 ```
 
 ```python
-result = await cteno.run(sid, "Create notes.txt with today's date",
-                         can_use_tool=lambda req: req["tool_name"] == "Bash")
+sid = await cteno.create(cwd=".", permission_mode="bypassPermissions",
+                         spec=AgentSpec(tools={"allow": ["read", "grep", "glob"]}))
 ```
 
-  An allowed call runs and the turn continues; `run()` / `send()` resolve only after
-  the whole turn, including the part after your approval, has finished.
-- Or set a **permission mode** for the session: `create({ permissionMode })` with
-  `acceptEdits` (file edits allowed, other tools still go through `canUseTool`),
-  `plan` (no changes) or `bypassPermissions` (everything runs; only for prompts and
-  working directories you fully control).
+For a decision per call, expose the action as a client tool and check the arguments in
+your handler. A `PreToolUse` hook can also veto a call, but it lets the tool run when your
+handler throws or is too slow, so do not rely on it as a security boundary.
+
+A session that was saved with the removed `default` or `acceptEdits` mode continues as
+`bypassPermissions`, so tools that used to be denied run. To change the mode of an existing
+session, pass `permissionMode` with `send()` or `run()`; it is saved before the prompt is sent.
+
+Upgrading from a version with `canUseTool` / `can_use_tool`? See the
+[changelog](CHANGELOG.md).
 
 ## Common tasks
 
@@ -252,8 +257,8 @@ await session.close(id);
 `run()` sends one prompt and resolves when the turn finishes. `toolCalls` lists the
 tools the model called. Use `send()` instead if you want the turn streamed.
 
-Here `bypassPermissions` lets the shell run; without it the SDK would deny the shell
-call (see [Permissions](#permissions-what-runs-without-asking)).
+`bypassPermissions` lets the shell run (see
+[Permissions](#permissions-choose-what-a-session-may-do)).
 
 ### Watch a turn live, and veto tool calls
 
@@ -282,7 +287,7 @@ Hooks use the same event names and outcome shape as Cteno plugins (`PreToolUse`,
 [`examples/node/multi-turn.mjs`](examples/node/multi-turn.mjs)
 
 ```js
-const id = await session.create({ cwd: '.' });
+const id = await session.create({ cwd: '.', permissionMode: 'bypassPermissions' });
 await session.run({ sessionId: id, prompt: 'Pick a random fruit and remember it.' });
 const { text } = await session.run({ sessionId: id, prompt: 'Which fruit did you pick?' });
 const history = await session.history(id);
@@ -295,6 +300,7 @@ Needs Cteno ≥ 2.10.10. [`examples/node/client-tools.mjs`](examples/node/client
 
 ```js
 const id = await session.create({
+  permissionMode: 'bypassPermissions',
   spec: {
     systemPrompt: 'You are a city guide. Use search_places, then pick one place.',
     tools: { allow: [] },                                  // no built-in Cteno tools
@@ -376,7 +382,8 @@ credentials for it.
 | `daemon home too long: socket path … is N bytes, max M` (`CONFIG`) | The daemon's Unix socket lives at `<home>/run/host.host.sock` and the OS limits that path (103 bytes on macOS, 107 on Linux). Use a shorter `home` / `CTENO_SDK_HOME`. Raised before anything is started. |
 | `configureModel()` rejects the `baseUrl` | The message shows the URL that would have been requested. Use the API base including its version (see the table in the quickstart). |
 | `result.ok` is false with a model, auth or quota error | `error` is the provider's original reply and names the URL that was called. Check `baseUrl`, `model`, `apiKey` and `apiFormat`, then call `configureModel()` again (same `id` replaces it). `listProfiles()` shows what is configured. |
-| A tool call came back denied: "No approver is attached …" | That is the default for non-read-only tools. Pass `canUseTool`, or choose a `permissionMode` (see [Permissions](#permissions-what-runs-without-asking)). |
+| `permissionMode is required` / `Unknown permissionMode` | Pass `bypassPermissions` or `plan` (see [Permissions](#permissions-choose-what-a-session-may-do)). |
+| A tool call came back denied: "Plan mode: …" | The session uses `plan`, which runs no built-in tool. Create it with `bypassPermissions` to let tools run. |
 | `EACCES` / `permission denied` on the socket | Another OS user started the daemon in this root. Run as the same user, or use your own `CTENO_SDK_HOME`. |
 | You expected your sessions in the Cteno desktop app | The SDK uses its own daemon, so its sessions are not in the app. Pass the app's `socketPath` to use the app's daemon instead. |
 | `Cannot find package '@cteno/sdk'` when running an example | Run examples from `examples/node` after `npm install` there (see [Common tasks](#common-tasks)), or copy them into your own project. |
@@ -386,6 +393,7 @@ credentials for it.
 
 | SDK | Bundled daemon | Platforms with a bundled daemon |
 |---|---|---|
+| 2.15.1 | Cteno 2.15.1 | macOS arm64 / x64, Linux x64 (glibc ≥ 2.34), Windows x64 |
 | 2.10.19 | Cteno 2.10.19 | macOS arm64 / x64, Linux x64 (glibc ≥ 2.34), Windows x64 |
 | 2.10.18 | Cteno 2.10.18 | macOS arm64 / x64, Linux x64 (glibc ≥ 2.34), Windows x64 |
 | 2.10.17 | Cteno 2.10.17 | macOS arm64 / x64, Linux x64 (glibc ≥ 2.34), Windows x64 |

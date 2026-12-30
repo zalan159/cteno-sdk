@@ -27,6 +27,7 @@
  * always keeps the running daemon.
  */
 import { spawn } from 'node:child_process';
+import { compareSemver } from './semver.js';
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, platform as osPlatform, arch as osArch } from 'node:os';
@@ -177,7 +178,67 @@ export interface DaemonOptions {
    * when you deliberately want cloud features.
    */
   env?: Record<string, string>;
+  /**
+   * Multi-user mode (docs/design/public-agents-node-protocol.md §6). Omit for
+   * the default single-user daemon. When set, the daemon verifies a tenant
+   * assertion on every call and refuses to start if the configuration is
+   * incomplete.
+   */
+  tenancy?: MultiUserTenancy;
   signal?: AbortSignal;
+}
+
+/** `--tenancy=multi-user --tenant-auth=required` and its knobs (protocol §6.1). */
+export interface MultiUserTenancy {
+  mode: 'multi-user';
+  /** Path of the tenant-assertion public key set (JSON, protocol §6.2). */
+  tenantKeys: string;
+  /** Assertion audience: this daemon's id. */
+  daemonId: string;
+  /** Assertion audience: the node this daemon runs on. */
+  nodeId: string;
+  /** Default `public`. */
+  tenantId?: string;
+  /** Global hard cap on running turns. Default 5. */
+  maxConcurrentTurns?: number;
+  /** Bounded FIFO behind the cap; full = `busy`. Default 30. */
+  maxQueuedTurns?: number;
+  /** Per-scenario caps. Default `{"code-video": 1}`. */
+  scenarioLimits?: Record<string, number>;
+  /** Heavy pool: the one space this daemon serves (`{"spaceId", "ownerType"}` file). */
+  spaceBinding?: string;
+  /** Heavy pool: prove OS isolation at start (needs `spaceBinding`). */
+  osPerSpace?: 'off' | 'required';
+}
+
+/** Environment a multi-user daemon reads its configuration from. */
+export function tenancyEnvironment(t: MultiUserTenancy): Record<string, string> {
+  if (t.mode !== 'multi-user') throw new SdkError('CONFIG', `unknown tenancy mode '${String(t.mode)}'`);
+  for (const [k, v] of [['tenantKeys', t.tenantKeys], ['daemonId', t.daemonId], ['nodeId', t.nodeId]] as const) {
+    if (typeof v !== 'string' || !v.trim()) throw new SdkError('CONFIG', `tenancy.${k} is required for multi-user mode`);
+  }
+  if (t.osPerSpace === 'required' && !t.spaceBinding) {
+    throw new SdkError('CONFIG', 'tenancy.osPerSpace=required needs tenancy.spaceBinding');
+  }
+  const positive = (name: string, n: number | undefined) => {
+    if (n === undefined) return undefined;
+    if (!Number.isInteger(n) || n < 1) throw new SdkError('CONFIG', `tenancy.${name} must be a positive integer`);
+    return String(n);
+  };
+  const env: Record<string, string | undefined> = {
+    CTENO_TENANCY: 'multi-user',
+    CTENO_TENANT_AUTH: 'required',
+    CTENO_TENANT_KEYS: t.tenantKeys,
+    CTENO_DAEMON_ID: t.daemonId,
+    CTENO_NODE_ID: t.nodeId,
+    CTENO_TENANT_ID: t.tenantId,
+    CTENO_MAX_CONCURRENT_TURNS: positive('maxConcurrentTurns', t.maxConcurrentTurns),
+    CTENO_MAX_QUEUED_TURNS: positive('maxQueuedTurns', t.maxQueuedTurns),
+    CTENO_SCENARIO_LIMITS: t.scenarioLimits ? JSON.stringify(t.scenarioLimits) : undefined,
+    CTENO_SPACE_BINDING: t.spaceBinding,
+    CTENO_OS_PER_SPACE: t.osPerSpace,
+  };
+  return Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) as Record<string, string>;
 }
 
 export interface DaemonHandle {
@@ -216,29 +277,29 @@ async function probe(endpoint: string, timeoutMs = 1500): Promise<{ version: str
 }
 
 /**
- * Compare dotted versions numerically (`2.10.10` > `2.9.28`). Missing parts
- * count as 0; pre-release suffixes are ignored. Exported for tests.
+ * Compare two SemVer 2.0.0 strings (`2.12.1-rc.4` < `2.12.1-rc.10` < `2.12.1`;
+ * `+build` metadata ignored). Throws on invalid SemVer. Exported for tests.
  */
 export function compareVersions(a: string, b: string): number {
-  const parts = (v: string) => v.split('-')[0].split('.').map(n => Number.parseInt(n, 10) || 0);
-  const x = parts(a); const y = parts(b);
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    const d = (x[i] ?? 0) - (y[i] ?? 0);
-    if (d !== 0) return d < 0 ? -1 : 1;
+  const res = compareSemver(a, b);
+  if (res === null) {
+    throw new Error(`Invalid SemVer comparison: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
   }
-  return 0;
+  return res;
 }
 
 /**
  * Should a running daemon be replaced by the bundled one? Only when it is
- * strictly OLDER (or reports no version): a newer daemon already speaks every
+ * strictly OLDER (or reports no/unparseable version): a newer daemon already speaks every
  * RPC this SDK uses (backward compatibility), and replacing it would make two
  * SDK versions sharing one instance root restart each other forever.
  */
 export function needsUpgrade(running: string | null, bundled: string | null): boolean {
   if (!bundled) return false;
   if (!running) return true;
-  return compareVersions(running, bundled) < 0;
+  const cmp = compareSemver(running, bundled);
+  if (cmp === null) return false;
+  return cmp < 0;
 }
 
 /** Environment for the bundled daemon. Exported for tests. */
@@ -342,7 +403,10 @@ export async function ensureDaemon(options: DaemonOptions = {}): Promise<DaemonH
   let child;
   try {
     child = spawn(binary.path, ['serve'], {
-      env: daemonEnvironment(layout, binary, process.env, options.env),
+      env: daemonEnvironment(layout, binary, process.env, {
+        ...(options.tenancy ? tenancyEnvironment(options.tenancy) : {}),
+        ...options.env,
+      }),
       cwd: layout.root,
       detached: true,
       stdio: ['ignore', log, log],

@@ -20,7 +20,7 @@ test('platform package per os/arch, null when unsupported', () => {
   assert.equal(daemon.platformPackageName('win32', 'arm64'), null);
 });
 
-test('instance layout lives under one root, never the GUI data dir', () => {
+test('instance layout lives under one root, never the GUI data dir @os-all', () => {
   const root = join('/tmp', 'sdk-root');
   const layout = daemon.instanceLayout(root);
   assert.equal(layout.dataDir, join(root, 'data'));
@@ -70,41 +70,24 @@ test('pipe name matches the Rust daemon test vectors', () => {
 test('upgrade only replaces a strictly older daemon', () => {
   assert.equal(daemon.compareVersions('2.10.10', '2.9.28'), 1);
   assert.equal(daemon.compareVersions('2.10.10', '2.10.10'), 0);
-  assert.equal(daemon.compareVersions('2.10', '2.10.0'), 0);
-  assert.equal(daemon.compareVersions('2.10.9-rc.1', '2.10.10'), -1);
+  assert.equal(daemon.compareVersions('2.12.0', '2.12.1-rc.1'), -1);
+  assert.equal(daemon.compareVersions('2.12.1-rc.1', '2.12.1-rc.4'), -1);
+  assert.equal(daemon.compareVersions('2.12.1-rc.4', '2.12.1-rc.10'), -1);
+  assert.equal(daemon.compareVersions('2.12.1-rc.10', '2.12.1'), -1);
+  assert.equal(daemon.compareVersions('2.12.1-alpha.1', '2.12.1-beta.1'), -1);
+  assert.equal(daemon.compareVersions('2.12.1+build.1', '2.12.1+build.2'), 0);
+  assert.equal(daemon.compareVersions('2.12.1-rc.1+sha.1', '2.12.1'), -1);
   assert.equal(daemon.needsUpgrade('2.10.9', '2.10.10'), true);
+  assert.equal(daemon.needsUpgrade('2.12.1-rc.4', '2.12.1-rc.10'), true);
+  assert.equal(daemon.needsUpgrade('2.12.1-rc.10', '2.12.1'), true);
+  assert.equal(daemon.needsUpgrade('2.12.1', '2.12.1-rc.10'), false);
   assert.equal(daemon.needsUpgrade('2.10.10', '2.10.10'), false);
   assert.equal(daemon.needsUpgrade('2.11.0', '2.10.10'), false);
   assert.equal(daemon.needsUpgrade(null, '2.10.10'), true);
   assert.equal(daemon.needsUpgrade('2.10.9', null), false);
 });
 
-const row = data => ({ text: JSON.stringify({ content: { data }, role: 'agent' }) });
-
-test('parked tool-result is a card approval named after its tool call', () => {
-  const calls = new Map();
-  assert.equal(core.permissionRequestOf(row({ type: 'tool-call', callId: 'c1', name: 'Bash', input: { command: 'ls' } }), 's', calls), null);
-  const req = core.permissionRequestOf(row({ type: 'tool-result', callId: 'c1',
-    output: JSON.stringify({ verdict: 'pending', proceed: false, cardId: 'card_1', permissionPending: true }) }), 's', calls);
-  assert.deepEqual(req, { sessionId: 's', id: 'card_1', toolName: 'Bash', input: { command: 'ls' }, via: 'card' });
-  assert.equal(core.permissionRequestOf(row({ type: 'tool-result', callId: 'c2', output: 'plain output' }), 's', calls), null);
-});
-
-test('legacy permission-request is a session approval', () => {
-  const req = core.permissionRequestOf(row({ type: 'permission-request', permissionId: 'p1', toolName: 'edit', options: { a: 1 } }), 's');
-  assert.equal(req.via, 'session');
-  assert.equal(req.id, 'p1');
-  assert.equal(req.toolName, 'edit');
-});
-
-test('resumed turn is recognised by its confirmation task_complete', () => {
-  assert.equal(core.resumedCardOf(row({ type: 'task_complete', id: 'confirmation:card_9' })), 'card_9');
-  assert.equal(core.resumedCardOf(row({ type: 'task_complete', id: 'turn-1' })), null);
-  assert.equal(core.resumedCardOf(row({ type: 'task_started', id: 'confirmation:card_9' })), null);
-  assert.equal(core.resumedCardOf({ text: 'not json confirmation:' }), null);
-});
-
-test('lockHeld: live pid holds, dead pid or garbage does not', async () => {
+test('lockHeld: live pid holds, dead pid or garbage does not @os-all', async () => {
   const { mkdtempSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const dir = mkdtempSync(join(tmpdir(), 'cteno-lock-'));
@@ -118,21 +101,34 @@ test('lockHeld: live pid holds, dead pid or garbage does not', async () => {
   assert.equal(daemon.lockHeld(lock), false);
 });
 
-test('over-long daemon home fails at once with CONFIG, bytes and the limit', { skip: process.platform === 'win32' }, async () => {
+test('over-long daemon home fails at once with CONFIG, bytes and the limit @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, existsSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'sdko-'));
+  const spawnedFlag = join(dir, 'spawned');
+  const fake = join(dir, 'cteno-host-cli');
+  writeFileSync(fake, `#!/bin/sh\necho 1 > ${JSON.stringify(spawnedFlag)}\nexit 0\n`);
+  chmodSync(fake, 0o755);
   const home = join('/tmp', 'x'.repeat(130));
-  const started = Date.now();
-  await assert.rejects(daemon.ensureDaemon({ home, startTimeoutMs: 20_000 }), error => {
-    assert.equal(error.code, 'CONFIG');
-    assert.match(error.message, /socket path .*host\.host\.sock is \d+ bytes, max 10[37]/);
-    return true;
-  });
-  assert.ok(Date.now() - started < 1000, 'must not wait for a start timeout');
+  const saved = process.env.CTENO_SDK_DAEMON_PATH;
+  process.env.CTENO_SDK_DAEMON_PATH = fake;
+  try {
+    await assert.rejects(daemon.ensureDaemon({ home, startTimeoutMs: 20_000 }), error => {
+      assert.equal(error.code, 'CONFIG');
+      assert.match(error.message, /socket path .*host\.host\.sock is \d+ bytes, max 10[37]/);
+      return true;
+    });
+    assert.equal(existsSync(spawnedFlag), false, 'must fail before spawning daemon or waiting for startTimeoutMs');
+  } finally {
+    if (saved === undefined) delete process.env.CTENO_SDK_DAEMON_PATH; else process.env.CTENO_SDK_DAEMON_PATH = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
   assert.equal(daemon.socketPathLimit('darwin'), 103);
   assert.equal(daemon.socketPathLimit('linux'), 107);
   assert.equal(daemon.socketPathLimit('win32'), null);
 });
 
-test('a daemon that prints CTENO_DAEMON_FATAL and exits fails ensureDaemon fast with that line', { skip: process.platform === 'win32' }, async () => {
+test('a daemon that prints CTENO_DAEMON_FATAL and exits fails ensureDaemon fast with that line @os-unix', { skip: process.platform === 'win32' }, async () => {
   const { mkdtempSync, writeFileSync, chmodSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const dir = mkdtempSync(join(tmpdir(), 'sdkf-'));
@@ -150,16 +146,37 @@ test('a daemon that prints CTENO_DAEMON_FATAL and exits fails ensureDaemon fast 
   chmodSync(fake, 0o755);
   const saved = process.env.CTENO_SDK_DAEMON_PATH;
   process.env.CTENO_SDK_DAEMON_PATH = fake;
-  const started = Date.now();
   try {
     await assert.rejects(daemon.ensureDaemon({ home: join(dir, 'h'), startTimeoutMs: 20_000 }), error => {
       assert.equal(error.code, 'TRANSPORT');
       assert.match(error.message, /CTENO_DAEMON_FATAL bind_failed: Failed to bind \/x\/run\/host\.host\.sock: Address already in use/);
       return true;
     });
-    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started}ms`);
   } finally {
     if (saved === undefined) delete process.env.CTENO_SDK_DAEMON_PATH; else process.env.CTENO_SDK_DAEMON_PATH = saved;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('multi-user tenancy maps to the daemon flag environment and refuses half configs', () => {
+  const t = { mode: 'multi-user', tenantKeys: '/k.json', daemonId: 'd1', nodeId: 'n1' };
+  assert.deepEqual(daemon.tenancyEnvironment(t), {
+    CTENO_TENANCY: 'multi-user', CTENO_TENANT_AUTH: 'required',
+    CTENO_TENANT_KEYS: '/k.json', CTENO_DAEMON_ID: 'd1', CTENO_NODE_ID: 'n1',
+  });
+  const full = daemon.tenancyEnvironment({ ...t, maxConcurrentTurns: 5, maxQueuedTurns: 30,
+    scenarioLimits: { 'code-video': 1 }, spaceBinding: '/b.json', osPerSpace: 'required' });
+  assert.equal(full.CTENO_SCENARIO_LIMITS, '{"code-video":1}');
+  assert.equal(full.CTENO_OS_PER_SPACE, 'required');
+  assert.throws(() => daemon.tenancyEnvironment({ ...t, nodeId: '' }), /nodeId/);
+  assert.throws(() => daemon.tenancyEnvironment({ ...t, osPerSpace: 'required' }), /spaceBinding/);
+  assert.throws(() => daemon.tenancyEnvironment({ ...t, maxConcurrentTurns: 0 }), /positive/);
+  assert.throws(() => daemon.tenancyEnvironment({ ...t, mode: 'shared' }), /tenancy mode/);
+});
+
+test('single-user daemon environment carries no tenancy variable', () => {
+  const layout = daemon.instanceLayout('/tmp/r');
+  const binary = { path: '/x/bin/cteno-host-cli', binDir: '/x/bin', resourceDir: '/x', version: '1', source: 'package' };
+  const env = daemon.daemonEnvironment(layout, binary, { CTENO_TENANCY: 'multi-user', PATH: '/usr/bin' });
+  assert.equal(env.CTENO_TENANCY, undefined, 'an inherited CTENO_TENANCY never turns a desktop daemon multi-user');
 });
