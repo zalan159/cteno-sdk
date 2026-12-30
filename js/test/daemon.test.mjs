@@ -188,7 +188,14 @@ async function startReadinessServer(socketPath, state) {
   mkdirSync(dirname(socketPath), { recursive: true });
   const connections = new Set();
   const machineId = state.machineId ?? 'cteno-test-machine';
+  let connectionCount = 0;
   const server = createServer(socket => {
+    socket.on('error', () => {});
+    connectionCount += 1;
+    if (state.dropConnections && connectionCount <= state.dropConnections) {
+      socket.destroy();
+      return;
+    }
     connections.add(socket);
     socket.on('close', () => connections.delete(socket));
     let buffer = '';
@@ -488,7 +495,7 @@ server.listen(join(hostRoot, 'host.host.sock'));
       if (!endingClosed) {
         assert.equal(settled, false, 'must not attach while ping.ending=true');
         endingClosed = true;
-        void endingSrv.close().then(() => rmSync(layout.endpoint, { force: true }));
+        void endingSrv.close().then(() => rmSync(layout.endpoint, { force: true })).catch(() => {});
       }
     },
     vendors: () => ({ vendors: [{ name: 'cteno', available: true }] }),
@@ -597,40 +604,42 @@ test('ensureDaemon stays backwards-compatible with legacy daemons lacking ping/v
 });
 
 test('ensureDaemon lock-race loser waits for booting winner and reports TIMEOUT with pending state on deadline @os-unix', { skip: process.platform === 'win32' }, async () => {
-  const { mkdtempSync, writeFileSync, chmodSync, rmSync } = await import('node:fs');
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const dir = mkdtempSync(join(tmpdir(), 'sdkw-'));
   const home = join(dir, 'h');
   const layout = daemon.instanceLayout(home);
-  const loserBin = join(dir, 'cteno-host-cli');
-  const signalFile = join(dir, 'loser-ran');
-  // Loser exits immediately, signaling the test to start the booting winner.
-  writeFileSync(loserBin, `#!/bin/sh\necho 1 > ${JSON.stringify(signalFile)}\nexit 0\n`);
-  chmodSync(loserBin, 0o755);
+  // Use a pre-existing OS binary that exits 0 immediately (simulating a daemon
+  // that lost the host-lock race) without paying macOS first-exec provenance
+  // latency on a newly written script under CI load.
+  const loserBin = ['/usr/bin/true', '/bin/true'].find(p => existsSync(p));
+  assert.ok(loserBin, 'expected /usr/bin/true or /bin/true on Unix');
 
   const savedBin = process.env.CTENO_SDK_DAEMON_PATH;
   process.env.CTENO_SDK_DAEMON_PATH = loserBin;
-  let winnerSrv = null;
+  let winnerPings = 0;
+  // Drop the initial pre-spawn probe so ensureDaemon enters the spawn path
+  // (not the attach path), then answer subsequent probes as a booting winner
+  // that never finishes bootComplete before the 400ms deadline.
+  const winnerSrv = await startReadinessServer(layout.endpoint, {
+    machineId: 'm-win',
+    dropConnections: 1,
+    methods: ['ping', 'm-win:list_available_vendors'],
+    ping: { ok: true, pid: process.pid, version: '2.15.1', bootComplete: false, ending: false, startupSucceeded: false },
+    onPing: () => { winnerPings += 1; },
+    vendors: { error: 'ExecutorRegistry not installed' },
+  });
   try {
-    // Wait until the loser has run (nothing listening yet when ensureDaemon starts),
-    // then bind the booting winner that never finishes bootComplete before deadline.
-    const { existsSync } = await import('node:fs');
-    const ensuring = daemon.ensureDaemon({ home, startTimeoutMs: 400 });
-    while (!existsSync(signalFile)) await new Promise(r => setImmediate(r));
-    winnerSrv = await startReadinessServer(layout.endpoint, {
-      machineId: 'm-win',
-      methods: ['ping', 'm-win:list_available_vendors'],
-      ping: { ok: true, pid: process.pid, version: '2.15.1', bootComplete: false, ending: false, startupSucceeded: false },
-      vendors: { error: 'ExecutorRegistry not installed' },
-    });
-    await assert.rejects(ensuring, error => {
+    await assert.rejects(daemon.ensureDaemon({ home, startTimeoutMs: 400 }), error => {
       assert.equal(error.code, 'TIMEOUT', `expected TIMEOUT (not TRANSPORT exited), got ${error.code}: ${error.message}`);
       assert.match(error.message, /ping\.bootComplete=false/);
       return true;
     });
+    assert.equal(existsSync(layout.logFile), true, 'ensureDaemon must have entered the spawn path');
+    assert.ok(winnerPings >= 1, 'ensureDaemon must have probed the booting winner after losing the lock race');
   } finally {
     if (savedBin === undefined) delete process.env.CTENO_SDK_DAEMON_PATH; else process.env.CTENO_SDK_DAEMON_PATH = savedBin;
-    await winnerSrv?.close();
+    await winnerSrv.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

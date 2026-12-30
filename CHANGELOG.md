@@ -7,6 +7,16 @@ the version of the Cteno daemon it bundles; see the compatibility table in the R
 
 ## [Unreleased]
 
+## [2.15.2] - 2026-12-31
+
+Bundles the Cteno 2.15.2 daemon.
+
+### Fixed
+- `CtenoSession.open()` (Node.js and Python) now waits until the bundled daemon finishes startup
+  and its local services and executor registry are ready before returning, preventing cold-start
+  races on the first request without fixed sleeps.
+- Public SDK export now includes `semver.ts` (required by exported modules).
+
 ## [2.15.1] - 2026-12-30
 
 Bundles the Cteno 2.15.1 daemon. The previous published version is 2.11.13.

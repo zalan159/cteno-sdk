@@ -53,6 +53,8 @@ function startFakeHost(handlers = {}) {
         if (!handler) { reply({ error: `Unknown method: ${request.method}` }); continue; }
         Promise.resolve(handler(request.params ?? {}, { push, reply, raw: frame => socket.write(JSON.stringify(frame) + '\n') })).then(result => {
           if (result !== undefined) reply({ result });
+        }, error => {
+          reply({ error: error instanceof Error ? error.message : String(error) });
         });
       }
     });
