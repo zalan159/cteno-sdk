@@ -20,6 +20,14 @@ def has_tool_result(req):
     return '"function_call_output"' in blob or '"role": "tool"' in blob or '"tool_result"' in blob
 
 
+def call_args(call):
+    args = {"command": PROBE_CMD, "timeout": 30}
+    # Code Mode: the model reaches the shell through a script.
+    if call == "code_exec":
+        args = {"code": "return await tools.shell(%s)" % json.dumps(args)}
+    return json.dumps(args)
+
+
 def tool_names(req):
     names = []
     for t in req.get("tools") or []:
@@ -64,7 +72,7 @@ class H(BaseHTTPRequestHandler):
         usage = {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}
         if call:
             item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": call,
-                    "arguments": json.dumps({"command": PROBE_CMD, "timeout": 30}), "status": "completed"}
+                    "arguments": call_args(call), "status": "completed"}
         else:
             item = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": TEXT, "annotations": []}]}
@@ -87,7 +95,7 @@ class H(BaseHTTPRequestHandler):
         base = {"id": "c1", "object": "chat.completion.chunk", "created": int(time.time()), "model": "mock-model"}
         usage = {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
         if call:
-            tc = [{"index": 0, "id": "call_1", "type": "function", "function": {"name": call, "arguments": json.dumps({"command": PROBE_CMD, "timeout": 30})}}]
+            tc = [{"index": 0, "id": "call_1", "type": "function", "function": {"name": call, "arguments": call_args(call)}}]
             msg, finish = {"role": "assistant", "content": None, "tool_calls": tc}, "tool_calls"
         else:
             msg, finish = {"role": "assistant", "content": TEXT}, "stop"

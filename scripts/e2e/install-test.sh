@@ -6,7 +6,7 @@ set -euo pipefail
 PKGS=$(cd "$1" && pwd); TARGET=$2; TAG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
-export CTENO_SDK_HOME="$WORK/sdk-home" MOCK_PORT=18996 MOCK_CALL_TOOL=shell MOCK_LOG="$WORK/mock.log"
+export CTENO_SDK_HOME="$WORK/sdk-home" MOCK_PORT=18996 MOCK_CALL_TOOL=code_exec MOCK_LOG="$WORK/mock.log"
 case "$TARGET" in win32-*) export MOCK_PROBE_CMD='New-Item -ItemType File -Force sdk-probe.txt | Out-Null'; PY=python ;; *) PY=python3 ;; esac
 "$PY" "$HERE/mock-llm.py" & MOCK=$!
 trap 'kill $MOCK 2>/dev/null || true' EXIT
