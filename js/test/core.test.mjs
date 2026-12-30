@@ -642,3 +642,125 @@ test('an error frame followed by a real answer is still a success (recovered tur
     assert.equal(result.text, 'PONG');
   } finally { session.dispose(); host.close(); }
 });
+
+test('CtenoSession.open({ socketPath }) waits for bootComplete and list_available_vendors before returning @os-unix', async () => {
+  let bootComplete = false;
+  let vendorsReady = false;
+  let settled = false;
+  let sawBooting = false;
+  let sawNotReadyVendors = false;
+  const dir = mkdtempSync(join(tmpdir(), 'cteno-core-ready-'));
+  const path = join(dir, 'host.host.sock');
+  const connections = new Set();
+  const server = createServer(socket => {
+    connections.add(socket);
+    socket.on('close', () => connections.delete(socket));
+    let buffer = '';
+    socket.on('data', chunk => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line);
+        const reply = v => socket.write(JSON.stringify({ requestId: req.requestId, ...v }) + '\n');
+        if (req.method === 'list-local-rpc-methods') {
+          reply({ result: { machineId: MACHINE, methods: ['ping', `${MACHINE}:ping`, `${MACHINE}:list_available_vendors`, `${MACHINE}:create-thread`] } });
+        } else if (req.method === 'ping' || req.method === `${MACHINE}:ping`) {
+          reply({ result: { ok: true, pid: process.pid, version: '2.15.1', bootComplete, ending: false, startupSucceeded: bootComplete } });
+          if (!bootComplete) {
+            assert.equal(settled, false, 'open({ socketPath }) must wait for ping.bootComplete');
+            sawBooting = true;
+            bootComplete = true;
+          }
+        } else if (req.method === 'list_available_vendors' || req.method === `${MACHINE}:list_available_vendors`) {
+          if (!vendorsReady) {
+            reply({ error: 'ExecutorRegistry not installed' });
+            assert.equal(settled, false, 'open({ socketPath }) must wait for list_available_vendors');
+            sawNotReadyVendors = true;
+            vendorsReady = true;
+          } else {
+            reply({ result: { vendors: [{ name: 'cteno', available: true }] } });
+          }
+        } else if (req.method === `${MACHINE}:create-thread`) {
+          assert.equal(bootComplete, true, 'create-thread must only run after bootComplete');
+          assert.equal(vendorsReady, true, 'create-thread must only run after vendorsReady');
+          reply({ result: { success: true, sessionId: 's-ready' } });
+        } else {
+          reply({ error: `Unknown method: ${req.method}` });
+        }
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(path, resolve));
+  try {
+    const session = await CtenoSession.open({ socketPath: path, startTimeoutMs: 5000 }).then(s => { settled = true; return s; });
+    try {
+      assert.equal(sawBooting, true);
+      assert.equal(sawNotReadyVendors, true);
+      assert.equal(await session.create({ cwd: '.', permissionMode: 'bypassPermissions' }), 's-ready');
+    } finally { session.dispose(); }
+  } finally {
+    for (const s of connections) s.destroy();
+    await new Promise(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CtenoSession.open({ socketPath }) fails fast on startupError and reports timeout cause @os-unix', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cteno-core-ready-err-'));
+  const path = join(dir, 'host.host.sock');
+  let mode = 'startup-fail';
+  const connections = new Set();
+  const server = createServer(socket => {
+    connections.add(socket);
+    socket.on('close', () => connections.delete(socket));
+    let buffer = '';
+    socket.on('data', chunk => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line);
+        const reply = v => socket.write(JSON.stringify({ requestId: req.requestId, ...v }) + '\n');
+        if (req.method === 'list-local-rpc-methods') {
+          reply({ result: { machineId: MACHINE, methods: ['ping', `${MACHINE}:list_available_vendors`] } });
+        } else if (req.method === 'ping') {
+          reply({
+            result: mode === 'startup-fail'
+              ? { ok: true, pid: 1, version: '2.15.1', bootComplete: true, ending: false, startupSucceeded: false, startupError: 'auth key unreadable' }
+              : { ok: true, pid: 1, version: '2.15.1', bootComplete: true, ending: false, startupSucceeded: true },
+          });
+        } else if (req.method === `${MACHINE}:list_available_vendors`) {
+          reply({ error: 'ExecutorRegistry not installed' });
+        } else {
+          reply({ error: `Unknown method: ${req.method}` });
+        }
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(path, resolve));
+  try {
+    const t0 = Date.now();
+    await assert.rejects(CtenoSession.open({ socketPath: path, startTimeoutMs: 20_000 }), error => {
+      assert.equal(error.code, 'TRANSPORT');
+      assert.match(error.message, /auth key unreadable/);
+      return true;
+    });
+    assert.ok(Date.now() - t0 < 5000, 'must fail fast without waiting for startTimeoutMs');
+
+    mode = 'vendors-stuck';
+    await assert.rejects(CtenoSession.open({ socketPath: path, timeoutMs: 250 }), error => {
+      assert.equal(error.code, 'TIMEOUT');
+      assert.match(error.message, /list_available_vendors.*ExecutorRegistry not installed/);
+      return true;
+    });
+  } finally {
+    for (const s of connections) s.destroy();
+    await new Promise(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -175,31 +175,163 @@ def daemon_environment(layout: InstanceLayout, binary: DaemonBinary,
 
 
 _NOT_RUNNING = object()
+_POLL_DELAYS = (0.02, 0.05, 0.1, 0.2)
+_WINNER_CRASH_GRACE = 15.0
 
 
-async def _probe(endpoint: str, timeout: float = 1.5):
-    """Running daemon's ``daemon_version`` (None if unknown), or ``_NOT_RUNNING``."""
+@dataclass
+class _ProbeResult:
+    status: str  # "unreachable" | "pending" | "ready" | "failed"
+    version: Optional[str] = None
+    reason: Optional[str] = None
+    machine_id: Optional[str] = None
+    ending: bool = False
+
+
+def _find_advertised_method(methods: list, bare: str, machine_id: Optional[str]) -> Optional[str]:
+    if bare in methods:
+        return bare
+    if machine_id:
+        scoped = "%s:%s" % (machine_id, bare)
+        if scoped in methods:
+            return scoped
+    suffix = ":" + bare
+    for m in methods:
+        if isinstance(m, str) and m.endswith(suffix):
+            return m
+    return None
+
+
+async def _probe_transport_readiness(transport, timeout: float) -> _ProbeResult:
+    try:
+        info = await transport.request("list-local-rpc-methods", {}, timeout)
+    except Exception as exc:  # noqa: BLE001
+        return _ProbeResult("unreachable", reason="list-local-rpc-methods failed: %s" % exc)
+    machine_id = info.get("machineId") if isinstance(info, dict) and isinstance(info.get("machineId"), str) else None
+    raw_methods = info.get("methods") if isinstance(info, dict) else None
+    methods = [m for m in raw_methods if isinstance(m, str)] if isinstance(raw_methods, list) else []
+
+    version: Optional[str] = None
+    try:
+        hello = await transport.request("__rpc.hello", {}, timeout)
+        if isinstance(hello, dict) and isinstance(hello.get("daemon_version"), str):
+            version = hello["daemon_version"]
+    except Exception:  # noqa: BLE001 — very old daemon: no version
+        pass
+
+    from .client import SdkError  # local import: avoid a cycle
+    ping_method = _find_advertised_method(methods, "ping", machine_id)
+    if ping_method is not None:
+        try:
+            pong = await transport.request(ping_method, {}, timeout)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, SdkError) and exc.code in ("CLOSED", "TRANSPORT"):
+                return _ProbeResult("unreachable", version=version, machine_id=machine_id,
+                                    reason="ping transport error: %s" % exc)
+            return _ProbeResult("pending", version=version, machine_id=machine_id,
+                                reason="ping failed: %s" % exc)
+        if isinstance(pong, dict):
+            boot_complete = pong.get("bootComplete")
+            startup_succeeded = pong.get("startupSucceeded")
+            ending = pong.get("ending") is True
+            if ending:
+                return _ProbeResult("pending", version=version, machine_id=machine_id,
+                                    reason="ping.ending=True", ending=True)
+            if boot_complete is True and startup_succeeded is False:
+                startup_err = pong.get("startupError")
+                detail = str(startup_err) if startup_err else "startupSucceeded=False"
+                return _ProbeResult("failed", version=version, machine_id=machine_id,
+                                    reason=detail, ending=False)
+            if isinstance(boot_complete, bool) and not boot_complete:
+                return _ProbeResult("pending", version=version, machine_id=machine_id,
+                                    reason="ping.bootComplete=False")
+
+    vendors_method = _find_advertised_method(methods, "list_available_vendors", machine_id)
+    if vendors_method is not None:
+        try:
+            await transport.request(vendors_method, {}, timeout)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, SdkError) and exc.code in ("CLOSED", "TRANSPORT"):
+                return _ProbeResult("unreachable", version=version, machine_id=machine_id,
+                                    reason="list_available_vendors transport error: %s" % exc)
+            return _ProbeResult("pending", version=version, machine_id=machine_id,
+                                reason="list_available_vendors error: %s" % exc)
+
+    return _ProbeResult("ready", version=version, machine_id=machine_id)
+
+
+async def _probe_readiness(endpoint: str, timeout: float = 1.5) -> _ProbeResult:
+    """Probe ``endpoint`` for full Track A (ping) + Track B (list_available_vendors) readiness."""
     from .client import _open_endpoint  # local import: avoid a cycle
     try:
         transport = await _open_endpoint(endpoint, timeout)
-    except Exception:  # noqa: BLE001
-        return _NOT_RUNNING
+    except Exception as exc:  # noqa: BLE001
+        return _ProbeResult("unreachable", reason="socket unreachable (%s)" % exc)
     try:
-        await transport.request("list-local-rpc-methods", {}, timeout)
-        try:
-            hello = await transport.request("__rpc.hello", {}, timeout)
-            version = hello.get("daemon_version") if isinstance(hello, dict) else None
-            return version if isinstance(version, str) else None
-        except Exception:  # noqa: BLE001 — very old daemon: no version
-            return None
-    except Exception:  # noqa: BLE001
-        return _NOT_RUNNING
+        return await _probe_transport_readiness(transport, timeout)
     finally:
         transport.close()
 
 
+async def _socket_alive(endpoint: str, timeout: float = 0.5) -> bool:
+    """True while the endpoint still answers ``list-local-rpc-methods`` (even if ending)."""
+    from .client import _open_endpoint  # local import: avoid a cycle
+    try:
+        transport = await _open_endpoint(endpoint, timeout)
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        await transport.request("list-local-rpc-methods", {}, timeout)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        transport.close()
+
+
+async def wait_daemon_ready(endpoint: str, timeout: float = 60.0) -> _ProbeResult:
+    """Wait until the daemon at ``endpoint`` passes readiness checks, or fail fast on startup/unreachable error."""
+    deadline = time.monotonic() + timeout
+    last_reason = "socket unreachable"
+    poll_idx = 0
+    saw_live = False
+    while True:
+        remaining = deadline - time.monotonic()
+        probe = await _probe_readiness(endpoint, min(1.5, max(0.1, remaining)))
+        if probe.status == "ready":
+            return probe
+        if probe.status == "failed":
+            raise DaemonError(
+                "The Cteno daemon at %s failed to start: %s" % (endpoint, probe.reason or "unknown startup error")
+            )
+        if probe.status == "unreachable" and not saw_live:
+            raise DaemonError(
+                "Could not reach a Cteno daemon at %s (%s)" % (endpoint, probe.reason or "socket unreachable"),
+                code="TRANSPORT",
+            )
+        if probe.status != "unreachable":
+            saw_live = True
+        if probe.reason:
+            last_reason = probe.reason
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DaemonError(
+                "The Cteno daemon at %s did not become ready within %ss (%s)" % (endpoint, timeout, last_reason),
+                code="TIMEOUT",
+            )
+        delay = _POLL_DELAYS[min(poll_idx, len(_POLL_DELAYS) - 1)]
+        poll_idx += 1
+        await asyncio.sleep(min(delay, remaining))
+
+
+async def _probe(endpoint: str, timeout: float = 1.5):
+    """Running daemon's ``daemon_version`` (None if unknown), or ``_NOT_RUNNING``."""
+    res = await _probe_readiness(endpoint, timeout)
+    return _NOT_RUNNING if res.status == "unreachable" else res.version
+
+
 async def _answers(endpoint: str, timeout: float = 1.5) -> bool:
-    return (await _probe(endpoint, timeout)) is not _NOT_RUNNING
+    return (await _probe_readiness(endpoint, timeout)).status == "ready"
 
 
 _SEMVER_RE = re.compile(
@@ -317,25 +449,63 @@ async def ensure_daemon(home: Optional[os.PathLike] = None, start_timeout: float
     layout = instance_layout(home)
     # Fail at once: a path the kernel cannot bind means a daemon nobody reaches.
     assert_endpoint_bindable(layout)
-    running = await _probe(layout.endpoint)
+    deadline = time.monotonic() + start_timeout
+    locks = (layout.host_root / "host.lock", layout.data_dir / "host.owner.lock")
+
+    def _probe_timeout() -> float:
+        return min(1.5, max(0.1, deadline - time.monotonic()))
+
+    initial = await _probe_readiness(layout.endpoint, _probe_timeout())
     binary: Optional[DaemonBinary] = None
-    if running is not _NOT_RUNNING:
-        # Upgrade: a daemon left by an older SDK is replaced by the bundled one.
+    if initial.status != "unreachable":
+        # Upgrade: a daemon left by an older SDK is replaced immediately.
         try:
             binary = resolve_daemon_binary()
         except DaemonError:
             binary = None
         keep = os.environ.get("CTENO_SDK_KEEP_DAEMON") == "1"
-        if keep or binary is None or not needs_upgrade(running, binary.version):
-            return DaemonHandle(layout, None, False, None, running)
-        await stop_daemon(home)
+        if not keep and binary is not None and needs_upgrade(initial.version, binary.version):
+            await stop_daemon(home)
+            deadline = time.monotonic() + start_timeout
+        else:
+            probe = initial
+            last_reason = probe.reason or "pending readiness"
+            poll_idx = 0
+            while True:
+                if probe.status == "ready":
+                    return DaemonHandle(layout, None, False, None, probe.version)
+                if probe.status == "failed":
+                    raise DaemonError("The Cteno daemon failed to start: %s" % (probe.reason or "unknown startup error"))
+                if probe.status == "unreachable":
+                    if not any(lock_held(l) for l in locks):
+                        break
+                    last_reason = "daemon exiting (host lock still held)"
+                elif probe.reason:
+                    last_reason = probe.reason
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DaemonError(
+                        "The Cteno daemon at %s did not become ready within %ss (%s)"
+                        % (layout.endpoint, start_timeout, last_reason),
+                        code="TIMEOUT",
+                    )
+                delay = _POLL_DELAYS[min(poll_idx, len(_POLL_DELAYS) - 1)]
+                poll_idx += 1
+                await asyncio.sleep(min(delay, remaining))
+                probe = await _probe_readiness(layout.endpoint, _probe_timeout())
+
+    if time.monotonic() >= deadline:
+        raise DaemonError(
+            "The bundled Cteno daemon did not become ready within %ss (socket unreachable)" % start_timeout,
+            code="TIMEOUT",
+        )
     if binary is None:
         binary = resolve_daemon_binary()
     for d in (layout.data_dir, layout.host_root, layout.log_file.parent):
         d.mkdir(parents=True, exist_ok=True)
     # Nothing answers, so a lock whose pid is dead is stale; older daemons
     # cannot always tell on their own (no `ps` in minimal containers).
-    for lock in (layout.host_root / "host.lock", layout.data_dir / "host.owner.lock"):
+    for lock in locks:
         if lock.exists() and not lock_held(lock):
             try:
                 lock.unlink()
@@ -351,11 +521,22 @@ async def ensure_daemon(home: Optional[os.PathLike] = None, start_timeout: float
         proc = subprocess.Popen([str(binary.path), "serve"], env=daemon_environment(layout, binary, extra=env),
                                 cwd=str(layout.root), stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
     _SPAWNED.append(proc)
-    deadline = time.monotonic() + start_timeout
+    last_reason = "socket unreachable"
+    poll_idx = 0
     while time.monotonic() < deadline:
-        if await _answers(layout.endpoint):
+        probe = await _probe_readiness(layout.endpoint, _probe_timeout())
+        if probe.status == "ready":
             alive = proc.poll() is None
-            return DaemonHandle(layout, binary, alive, proc.pid if alive else None, binary.version)
+            return DaemonHandle(layout, binary, alive, proc.pid if alive else None, probe.version or binary.version)
+        if probe.status == "failed":
+            code = proc.poll()
+            raise DaemonError(
+                "The bundled Cteno daemon failed to start: %s%s. Log: %s\n%s"
+                % (probe.reason or "unknown startup error",
+                   " (exit code %s)" % code if code is not None else "",
+                   layout.log_file, _startup_log(layout.log_file, log_start)))
+        if probe.reason:
+            last_reason = probe.reason
         fatal = _fatal_line(layout.log_file, log_start)
         if fatal:
             # The daemon said why it cannot serve; no concurrent winner is coming.
@@ -364,17 +545,49 @@ async def ensure_daemon(home: Optional[os.PathLike] = None, start_timeout: float
                               % (fatal, " (exit code %s)" % code if code is not None else "",
                                  layout.log_file, _startup_log(layout.log_file, log_start)))
         if proc.poll() is not None:
-            # Lost the host-lock race to a concurrent start: wait for the winner.
-            winner = min(deadline, time.monotonic() + 15)
+            # Lost the host-lock race to a concurrent start: wait for the winner to become ready.
+            # Keep the short crash grace cap only while nothing answers; once a live booting
+            # winner is observed, promote the limit to the full start_timeout deadline.
+            winner = min(deadline, time.monotonic() + _WINNER_CRASH_GRACE)
+            saw_live_winner = False
+            winner_poll = 0
             while time.monotonic() < winner:
-                if await _answers(layout.endpoint):
-                    return DaemonHandle(layout, binary, False, None)
-                await asyncio.sleep(0.2)
-            raise DaemonError("The bundled Cteno daemon exited during startup (code %s). Log: %s\n%s"
-                              % (proc.returncode, layout.log_file, _startup_log(layout.log_file, log_start)))
-        await asyncio.sleep(0.2)
-    raise DaemonError("The bundled Cteno daemon did not answer within %ss. Log: %s\n%s"
-                      % (start_timeout, layout.log_file, _startup_log(layout.log_file, log_start)), code="TIMEOUT")
+                wprobe = await _probe_readiness(layout.endpoint, min(1.5, max(0.1, winner - time.monotonic())))
+                if wprobe.status == "ready":
+                    return DaemonHandle(layout, binary, False, None, wprobe.version)
+                if wprobe.status == "failed":
+                    raise DaemonError(
+                        "The bundled Cteno daemon failed to start: %s. Log: %s\n%s"
+                        % (wprobe.reason or "unknown startup error",
+                           layout.log_file, _startup_log(layout.log_file, log_start)))
+                if wprobe.status == "pending" and not wprobe.ending:
+                    saw_live_winner = True
+                    winner = deadline
+                if wprobe.reason:
+                    last_reason = wprobe.reason
+                rem = winner - time.monotonic()
+                if rem <= 0:
+                    break
+                delay = _POLL_DELAYS[min(winner_poll, len(_POLL_DELAYS) - 1)]
+                winner_poll += 1
+                await asyncio.sleep(min(delay, rem))
+            if saw_live_winner:
+                raise DaemonError(
+                    "The bundled Cteno daemon did not become ready within %ss (%s). Log: %s\n%s"
+                    % (start_timeout, last_reason, layout.log_file, _startup_log(layout.log_file, log_start)),
+                    code="TIMEOUT",
+                )
+            raise DaemonError("The bundled Cteno daemon exited during startup (code %s; last readiness status: %s). Log: %s\n%s"
+                              % (proc.returncode, last_reason, layout.log_file, _startup_log(layout.log_file, log_start)))
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        delay = _POLL_DELAYS[min(poll_idx, len(_POLL_DELAYS) - 1)]
+        poll_idx += 1
+        await asyncio.sleep(min(delay, rem))
+    raise DaemonError("The bundled Cteno daemon did not become ready within %ss (%s). Log: %s\n%s"
+                      % (start_timeout, last_reason, layout.log_file, _startup_log(layout.log_file, log_start)),
+                      code="TIMEOUT")
 
 
 async def stop_daemon(home: Optional[os.PathLike] = None, timeout: float = 30.0) -> bool:
@@ -396,7 +609,7 @@ async def stop_daemon(home: Optional[os.PathLike] = None, timeout: float = 30.0)
     locks = (layout.host_root / "host.lock", layout.data_dir / "host.owner.lock")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not await _answers(layout.endpoint, 0.5) and not any(lock_held(l) for l in locks):
+        if not await _socket_alive(layout.endpoint, 0.5) and not any(lock_held(l) for l in locks):
             return True
         await asyncio.sleep(0.2)
     raise DaemonError("The SDK daemon at %s did not stop" % layout.endpoint)

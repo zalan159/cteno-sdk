@@ -24,7 +24,7 @@
 import { connectNodeIpc } from './node.js';
 import { resolve as resolvePath } from 'node:path';
 import { type OwnerEndpoint } from './discover.js';
-import { ensureDaemon, type DaemonHandle, type DaemonOptions } from './daemon.js';
+import { ensureDaemon, waitForEndpointReady, type DaemonHandle, type DaemonOptions } from './daemon.js';
 import { methodTier } from './method-tiers.js';
 import { SdkError, type CallOptions, type JsonValue, type Transport } from './index.js';
 
@@ -285,6 +285,8 @@ export interface OpenOptions {
   socketPath?: string;
   /** Options for the SDK's own daemon. Ignored with `socketPath`. */
   daemon?: DaemonOptions;
+  /** How long to wait for the daemon to finish starting before returning. */
+  startTimeoutMs?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -316,21 +318,30 @@ export class CtenoSession {
   static async open(options: OpenOptions = {}): Promise<CtenoSession> {
     let handle: DaemonHandle | null = null;
     let endpoint: OwnerEndpoint;
+    const signal = options.signal ?? options.daemon?.signal;
     if (options.socketPath) {
       endpoint = { path: options.socketPath, hostRoot: '', kind: 'release' };
+      await waitForEndpointReady(options.socketPath, {
+        timeoutMs: options.startTimeoutMs ?? options.daemon?.startTimeoutMs ?? options.timeoutMs ?? 10_000,
+        signal,
+      });
     } else {
-      handle = await ensureDaemon({ ...options.daemon, signal: options.signal ?? options.daemon?.signal });
+      handle = await ensureDaemon({
+        ...options.daemon,
+        startTimeoutMs: options.daemon?.startTimeoutMs ?? options.startTimeoutMs,
+        signal,
+      });
       endpoint = { path: handle.layout.endpoint, hostRoot: handle.layout.hostRoot, kind: 'release' };
     }
     let transport: Transport | undefined;
     try {
       transport = await connectNodeIpc(endpoint.path, {
-        signal: options.signal,
+        signal,
         timeoutMs: options.timeoutMs ?? 10_000,
       });
       // A stale socket file connects and then goes nowhere, so liveness is
       // only proven by a reply. It also carries the machine id we need.
-      const machineId = await resolveMachineId(transport, options);
+      const machineId = await resolveMachineId(transport, { ...options, signal });
       return new CtenoSession(transport, machineId, endpoint, handle);
     } catch (error) {
       transport?.close();

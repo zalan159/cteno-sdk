@@ -346,5 +346,117 @@ class DiscoveryTest(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+class OpenReadinessTest(unittest.TestCase):
+    """CtenoSession.open() waits for ping + list_available_vendors readiness and preserves errors."""
+
+    def setUp(self):
+        import shutil
+        self._tmp = tempfile.mkdtemp(prefix="cteno-py-rdy-")
+        self._cleanup = lambda: shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def tearDown(self):
+        self._cleanup()
+
+    @staticmethod
+    def _fake_daemon_cls():
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from test_daemon import _ControlledFakeDaemon
+        return _ControlledFakeDaemon
+
+    def test_open_socket_path_waits_for_boot_complete_and_vendors(self):
+        FakeDaemon = self._fake_daemon_cls()
+        sock_path = os.path.join(self._tmp, "host.host.sock")
+        srv = FakeDaemon(sock_path, machine_id=MACHINE, boot_complete=False, vendors_ready=False).start()
+
+        async def scenario():
+            try:
+                task = asyncio.create_task(CtenoSession.open(socket_path=sock_path, start_timeout=5.0))
+                self.assertTrue(await asyncio.to_thread(srv.ping_seen.wait, 2.0),
+                                "open(socket_path=...) did not probe ping")
+                await asyncio.sleep(0)
+                self.assertFalse(task.done(), "open(socket_path=...) returned before bootComplete=True")
+
+                srv.boot_gate.set()
+                self.assertTrue(await asyncio.to_thread(srv.vendors_error_seen.wait, 2.0),
+                                "open(socket_path=...) did not probe list_available_vendors")
+                await asyncio.sleep(0)
+                self.assertFalse(task.done(), "open(socket_path=...) returned before list_available_vendors succeeded")
+
+                srv.vendors_gate.set()
+                session = await asyncio.wait_for(task, timeout=2.0)
+                try:
+                    self.assertEqual(session.machine_id, MACHINE)
+                finally:
+                    session.close()
+            finally:
+                srv.stop()
+
+        run(scenario())
+
+    def test_open_socket_path_preserves_startup_failure_and_timeout_reason(self):
+        FakeDaemon = self._fake_daemon_cls()
+
+        # Fail-fast on startupSucceeded=False
+        fail_sock = os.path.join(self._tmp, "fail.sock")
+        fail_srv = FakeDaemon(
+            fail_sock, machine_id=MACHINE, boot_complete=True,
+            startup_succeeded=False, startup_error="machine auth db corrupt",
+        ).start()
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                run(CtenoSession.open(socket_path=fail_sock, start_timeout=10.0))
+            self.assertNotEqual(ctx.exception.code, "TIMEOUT")
+            self.assertIn("machine auth db corrupt", str(ctx.exception))
+        finally:
+            fail_srv.stop()
+
+        # Timeout preserves exact pending reason
+        slow_sock = os.path.join(self._tmp, "slow.sock")
+        slow_srv = FakeDaemon(
+            slow_sock, machine_id=MACHINE, boot_complete=False, vendors_ready=False,
+        ).start()
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                run(CtenoSession.open(socket_path=slow_sock, start_timeout=0.15))
+            self.assertEqual(ctx.exception.code, "TIMEOUT")
+            self.assertIn("ping.bootComplete=False", str(ctx.exception))
+        finally:
+            slow_srv.stop()
+
+        # Unreachable socket_path fails fast with TRANSPORT (does not hang for start_timeout)
+        import time
+        missing_sock = os.path.join(self._tmp, "nonexistent.sock")
+        t0 = time.monotonic()
+        with self.assertRaises(SdkError) as ctx:
+            run(CtenoSession.open(socket_path=missing_sock, start_timeout=10.0))
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertEqual(ctx.exception.code, "TRANSPORT")
+        self.assertIn(missing_sock, str(ctx.exception))
+
+    def test_open_home_forwards_start_timeout_and_preserves_timeout_reason(self):
+        from cteno_sdk import daemon
+
+        FakeDaemon = self._fake_daemon_cls()
+        home = os.path.join(self._tmp, "mh")
+        layout = daemon.instance_layout(home)
+        srv = FakeDaemon(
+            layout.endpoint, machine_id=MACHINE, boot_complete=True,
+            startup_succeeded=True, ending=False, vendors_ready=False,
+        ).start()
+        saved = os.environ.get("CTENO_SDK_DAEMON_PATH")
+        os.environ.pop("CTENO_SDK_DAEMON_PATH", None)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                run(CtenoSession.open(home=home, start_timeout=0.15))
+            self.assertEqual(ctx.exception.code, "TIMEOUT")
+            self.assertIn("ExecutorRegistry not installed", str(ctx.exception))
+        finally:
+            if saved is not None:
+                os.environ["CTENO_SDK_DAEMON_PATH"] = saved
+            srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

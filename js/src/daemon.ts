@@ -251,29 +251,190 @@ export interface DaemonHandle {
   version: string | null;
 }
 
-/** Does something answer on this endpoint? A reply, not a socket file, is proof. */
-async function answers(endpoint: string, timeoutMs = 1500): Promise<boolean> {
-  return (await probe(endpoint, timeoutMs)) !== null;
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** `{version}` of the daemon answering on `endpoint`, or null when nothing answers. */
-async function probe(endpoint: string, timeoutMs = 1500): Promise<{ version: string | null } | null> {
+function findAdvertisedMethod(methods: unknown, bare: string): string | null {
+  if (!Array.isArray(methods)) return null;
+  if (methods.includes(bare)) return bare;
+  const suffix = `:${bare}`;
+  const scoped = methods.find((m): m is string => typeof m === 'string' && m.endsWith(suffix));
+  return scoped ?? null;
+}
+
+function describeRpcError(error: unknown): string {
+  if (error instanceof SdkError) {
+    if (typeof error.detail === 'string' && error.detail.trim()) return error.detail.trim();
+    if (error.detail instanceof Error && error.detail.message) return error.detail.message;
+    if (isObject(error.detail) && typeof error.detail.message === 'string' && error.detail.message.trim()) {
+      return error.detail.message.trim();
+    }
+    if (error.detail != null && typeof error.detail === 'object') {
+      try { return JSON.stringify(error.detail); } catch { /* fall through */ }
+    }
+    return error.message;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+type ProbeResult =
+  | { status: 'unreachable'; reason: string }
+  | { status: 'ready'; version: string | null }
+  | { status: 'not-ready'; version: string | null; reason: string; ending: boolean }
+  | { status: 'failed'; version: string | null; error: string };
+
+/** Does something answer on this endpoint at all (even while shutting down)? Used by stopDaemon. */
+async function socketAnswers(endpoint: string, timeoutMs = 1500): Promise<boolean> {
   try {
     const transport = await connectNodeIpc(endpoint, { timeoutMs });
     try {
       await transport.request('list-local-rpc-methods', {}, { timeoutMs });
-      let version: string | null = null;
-      try {
-        const hello = await transport.request('__rpc.hello', {}, { timeoutMs }) as { daemon_version?: unknown } | null;
-        if (hello && typeof hello.daemon_version === 'string') version = hello.daemon_version;
-      } catch { /* very old daemon: no version */ }
-      return { version };
+      return true;
     } finally {
       transport.close();
     }
   } catch {
-    return null;
+    return false;
   }
+}
+
+/**
+ * Probe a daemon endpoint for both liveness and startup readiness.
+ *
+ * Beyond `list-local-rpc-methods` + `__rpc.hello`, checks the daemon's two
+ * read-only readiness signals when advertised:
+ * - `ping` (Track A: `bootComplete && startupSucceeded && !ending`, failing
+ *   fast on `startupSucceeded === false` with `startupError`);
+ * - `list_available_vendors` (Track B: executor registry & local services).
+ *
+ * Backwards-compatible: daemons that do not advertise `ping` /
+ * `list_available_vendors` (or whose `ping` omits `bootComplete`) are treated
+ * as ready as soon as `list-local-rpc-methods` responds.
+ */
+async function probeEndpoint(
+  endpoint: string,
+  timeoutMs = 1500,
+  options: { signal?: AbortSignal; readVersion?: boolean } = {},
+): Promise<ProbeResult> {
+  if (options.signal?.aborted) throw new SdkError('CANCELLED', 'Daemon readiness check cancelled');
+  let transport;
+  try {
+    transport = await connectNodeIpc(endpoint, { timeoutMs, signal: options.signal });
+  } catch (error) {
+    if (options.signal?.aborted || (error instanceof SdkError && error.code === 'CANCELLED')) throw error;
+    return { status: 'unreachable', reason: `socket unreachable: ${describeRpcError(error)}` };
+  }
+  try {
+    let info: unknown;
+    try {
+      info = await transport.request('list-local-rpc-methods', {}, { timeoutMs, signal: options.signal });
+    } catch (error) {
+      if (options.signal?.aborted || (error instanceof SdkError && error.code === 'CANCELLED')) throw error;
+      return { status: 'unreachable', reason: `list-local-rpc-methods failed: ${describeRpcError(error)}` };
+    }
+    let version: string | null = null;
+    if (options.readVersion !== false) {
+      try {
+        const hello = await transport.request('__rpc.hello', {}, { timeoutMs, signal: options.signal }) as { daemon_version?: unknown } | null;
+        if (hello && typeof hello.daemon_version === 'string') version = hello.daemon_version;
+      } catch { /* very old daemon: no version */ }
+    }
+    const methods = isObject(info) ? info.methods : null;
+
+    const pingMethod = findAdvertisedMethod(methods, 'ping');
+    if (pingMethod) {
+      let pong: unknown;
+      try {
+        pong = await transport.request(pingMethod, {}, { timeoutMs, signal: options.signal });
+      } catch (error) {
+        if (options.signal?.aborted || (error instanceof SdkError && error.code === 'CANCELLED')) throw error;
+        if (error instanceof SdkError && (error.code === 'CLOSED' || error.code === 'TRANSPORT')) {
+          return { status: 'unreachable', reason: `ping failed: ${describeRpcError(error)}` };
+        }
+        return { status: 'not-ready', version, reason: `ping: ${describeRpcError(error)}`, ending: false };
+      }
+      if (isObject(pong)) {
+        if (pong.ending === true) {
+          return { status: 'not-ready', version, reason: 'ping.ending=true', ending: true };
+        }
+        if (typeof pong.bootComplete === 'boolean') {
+          if (!pong.bootComplete) {
+            return { status: 'not-ready', version, reason: 'ping.bootComplete=false', ending: false };
+          }
+          if (pong.startupSucceeded === false) {
+            const startupError = typeof pong.startupError === 'string' && pong.startupError.trim()
+              ? pong.startupError.trim()
+              : 'daemon startup failed';
+            return { status: 'failed', version, error: startupError };
+          }
+        }
+      }
+    }
+
+    const vendorsMethod = findAdvertisedMethod(methods, 'list_available_vendors');
+    if (vendorsMethod) {
+      try {
+        await transport.request(vendorsMethod, {}, { timeoutMs, signal: options.signal });
+      } catch (error) {
+        if (options.signal?.aborted || (error instanceof SdkError && error.code === 'CANCELLED')) throw error;
+        if (error instanceof SdkError && (error.code === 'CLOSED' || error.code === 'TRANSPORT')) {
+          return { status: 'unreachable', reason: `list_available_vendors failed: ${describeRpcError(error)}` };
+        }
+        return { status: 'not-ready', version, reason: `list_available_vendors: ${describeRpcError(error)}`, ending: false };
+      }
+    }
+
+    return { status: 'ready', version };
+  } finally {
+    transport.close();
+  }
+}
+
+/**
+ * Wait until a daemon already listening at `endpoint` finishes startup.
+ *
+ * Fails immediately with TRANSPORT if nothing is listening on the first probe
+ * or if `ping` reports `startupSucceeded === false`. Times out with the exact
+ * readiness condition still pending.
+ */
+export async function waitForEndpointReady(
+  endpoint: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const deadline = Date.now() + timeoutMs;
+  const budget = () => Math.min(1500, Math.max(50, deadline - Date.now()));
+  let res = await probeEndpoint(endpoint, budget(), { signal: options.signal, readVersion: false });
+  if (res.status === 'ready') return;
+  if (res.status === 'unreachable') {
+    throw new SdkError('TRANSPORT', `Could not reach a Cteno daemon at ${endpoint} (${res.reason})`);
+  }
+  if (res.status === 'failed') {
+    throw new SdkError('TRANSPORT', `Cteno daemon at ${endpoint} failed during startup: ${res.error}`);
+  }
+  let lastReason = res.reason;
+  let sawEnding = res.ending;
+  while (Date.now() < deadline) {
+    if (options.signal?.aborted) throw new SdkError('CANCELLED', 'Daemon readiness wait cancelled');
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(50, remaining));
+    if (Date.now() >= deadline) break;
+    res = await probeEndpoint(endpoint, budget(), { signal: options.signal, readVersion: false });
+    if (res.status === 'ready') return;
+    if (res.status === 'failed') {
+      throw new SdkError('TRANSPORT', `Cteno daemon at ${endpoint} failed during startup: ${res.error}`);
+    }
+    if (res.status === 'not-ready') {
+      lastReason = res.reason;
+      sawEnding = sawEnding || res.ending;
+    } else {
+      lastReason = sawEnding ? `socket unreachable after ping.ending=true (${res.reason})` : res.reason;
+    }
+  }
+  throw new SdkError('TIMEOUT',
+    `Cteno daemon at ${endpoint} did not become ready within ${timeoutMs}ms (last state: ${lastReason})`);
 }
 
 /**
@@ -373,18 +534,61 @@ export async function ensureDaemon(options: DaemonOptions = {}): Promise<DaemonH
   // Fail in milliseconds, not after a start timeout: a path the kernel cannot
   // bind means the daemon would start and never be reachable.
   assertEndpointBindable(layout);
-  const running = await probe(layout.endpoint);
+  const startTimeoutMs = options.startTimeoutMs ?? 60_000;
+  let deadline = Date.now() + startTimeoutMs;
+  const probeBudget = () => Math.min(1500, Math.max(50, deadline - Date.now()));
+  const locks = [join(layout.hostRoot, 'host.lock'), join(layout.dataDir, 'host.owner.lock')];
+
+  const running = await probeEndpoint(layout.endpoint, probeBudget(), { signal: options.signal });
   let binary: DaemonBinary | null = null;
-  if (running) {
+  if (running.status !== 'unreachable') {
     // Upgrade: a daemon left behind by an older SDK version is replaced by
     // the bundled one. Sessions and data persist on disk; clients attached
     // to the old process reconnect on their next open().
     try { binary = resolveDaemonBinary(); } catch { binary = null; }
     const keep = process.env.CTENO_SDK_KEEP_DAEMON === '1';
-    if (keep || !binary || !needsUpgrade(running.version, binary.version)) {
-      return { layout, binary: null, started: false, pid: null, version: running.version };
+    if (!keep && binary && needsUpgrade(running.version, binary.version)) {
+      await stopDaemon({ home: options.home });
+      deadline = Date.now() + startTimeoutMs;
+    } else {
+      // Attach path: wait until the running daemon finishes startup (Track A +
+      // Track B), fail fast on startupError, or fall through to spawn if an
+      // ending daemon exits while we wait.
+      let attached: ProbeResult = running;
+      let sawEnding = attached.status === 'not-ready' && attached.ending;
+      let lastReason = attached.status === 'not-ready' ? attached.reason : '';
+      while (true) {
+        if (attached.status === 'ready') {
+          return { layout, binary: null, started: false, pid: null, version: attached.version };
+        }
+        if (attached.status === 'failed') {
+          throw new SdkError('TRANSPORT', `The Cteno daemon at ${layout.endpoint} failed during startup: ${attached.error}`);
+        }
+        if (attached.status === 'unreachable') {
+          // If the daemon was shutting down (`ping.ending=true`), wait briefly
+          // for its host lock to release before spawning a replacement.
+          while (sawEnding && locks.some(lockHeld) && Date.now() < deadline) {
+            if (options.signal?.aborted) throw new SdkError('CANCELLED', 'Daemon start cancelled');
+            await sleep(Math.min(50, Math.max(0, deadline - Date.now())));
+          }
+          break;
+        }
+        lastReason = attached.reason;
+        sawEnding = sawEnding || attached.ending;
+        if (options.signal?.aborted) throw new SdkError('CANCELLED', 'Daemon start cancelled');
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new SdkError('TIMEOUT',
+            `The Cteno daemon at ${layout.endpoint} did not become ready within ${startTimeoutMs}ms (last state: ${lastReason})`);
+        }
+        await sleep(Math.min(50, remaining));
+        if (Date.now() >= deadline) {
+          throw new SdkError('TIMEOUT',
+            `The Cteno daemon at ${layout.endpoint} did not become ready within ${startTimeoutMs}ms (last state: ${lastReason})`);
+        }
+        attached = await probeEndpoint(layout.endpoint, probeBudget(), { signal: options.signal });
+      }
     }
-    await stopDaemon({ home: options.home });
   }
 
   binary ??= resolveDaemonBinary();
@@ -392,7 +596,7 @@ export async function ensureDaemon(options: DaemonOptions = {}): Promise<DaemonH
   // Nothing answers, so a lock whose pid is dead is stale (a daemon that
   // exited without cleanup). Older daemons cannot always tell on their own
   // (no `ps` in minimal containers), so clear it here.
-  for (const lock of [join(layout.hostRoot, 'host.lock'), join(layout.dataDir, 'host.owner.lock')]) {
+  for (const lock of locks) {
     if (existsSync(lock) && !lockHeld(lock)) rmSync(lock, { force: true });
   }
   // Rotate a runaway log before handing it to a new process; the daemon also
@@ -420,13 +624,19 @@ export async function ensureDaemon(options: DaemonOptions = {}): Promise<DaemonH
   child.once('error', () => { exited = { code: null, signal: 'spawn-error' }; });
   child.unref();
 
-  const deadline = Date.now() + (options.startTimeoutMs ?? 60_000);
+  let lastReason = 'socket unreachable';
   while (Date.now() < deadline) {
     if (options.signal?.aborted) throw new SdkError('CANCELLED', 'Daemon start cancelled');
-    if (await answers(layout.endpoint)) {
-      // `exited` set here means we lost a start race and the winner answered.
-      return { layout, binary, started: exited === null, pid: exited === null ? child.pid ?? null : null, version: binary.version };
+    const res = await probeEndpoint(layout.endpoint, probeBudget(), { signal: options.signal });
+    if (res.status === 'ready') {
+      // `exited` set here means we lost a start race and the winner became ready.
+      return { layout, binary, started: exited === null, pid: exited === null ? child.pid ?? null : null, version: res.version ?? binary.version };
     }
+    if (res.status === 'failed') {
+      throw new SdkError('TRANSPORT',
+        `The bundled Cteno daemon failed during startup: ${res.error}. Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
+    }
+    lastReason = res.reason;
     const fatal = fatalLine(layout.logFile, logStart);
     if (fatal) {
       // The daemon said why it cannot serve; a concurrent winner is not
@@ -436,20 +646,41 @@ export async function ensureDaemon(options: DaemonOptions = {}): Promise<DaemonH
     }
     if (exited) {
       // Lost the host-lock race to a concurrent open() (or to a daemon still
-      // shutting down): wait for the winner. Anything else is a real failure,
-      // reported with the log tail.
-      const deadlineForWinner = Math.min(deadline, Date.now() + 15_000);
+      // shutting down): wait up to 15s for a winner to answer; once a live
+      // booting winner is seen (`not-ready` and `!ending`), honor the full
+      // `startTimeoutMs` (`deadline`) and report TIMEOUT if it never finishes.
+      let sawBootingWinner = res.status === 'not-ready' && !res.ending;
+      let deadlineForWinner = sawBootingWinner ? deadline : Math.min(deadline, Date.now() + 15_000);
       while (Date.now() < deadlineForWinner) {
-        if (await answers(layout.endpoint)) return { layout, binary, started: false, pid: null, version: null };
-        await sleep(200);
+        if (options.signal?.aborted) throw new SdkError('CANCELLED', 'Daemon start cancelled');
+        const winnerRes = await probeEndpoint(layout.endpoint, Math.min(1500, Math.max(50, deadlineForWinner - Date.now())), { signal: options.signal });
+        if (winnerRes.status === 'ready') return { layout, binary, started: false, pid: null, version: winnerRes.version };
+        if (winnerRes.status === 'failed') {
+          throw new SdkError('TRANSPORT',
+            `The bundled Cteno daemon failed during startup: ${winnerRes.error}. Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
+        }
+        if (winnerRes.status === 'not-ready' && !winnerRes.ending) {
+          sawBootingWinner = true;
+          deadlineForWinner = deadline;
+        }
+        lastReason = winnerRes.reason;
+        const remaining = deadlineForWinner - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(50, remaining));
+      }
+      if (sawBootingWinner && Date.now() >= deadline) {
+        throw new SdkError('TIMEOUT',
+          `The bundled Cteno daemon did not become ready within ${startTimeoutMs}ms (last state: ${lastReason}). Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
       }
       throw new SdkError('TRANSPORT',
-        `The bundled Cteno daemon exited during startup (${describeExit(exited)}). Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
+        `The bundled Cteno daemon exited during startup (${describeExit(exited)}; last state: ${lastReason}). Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
     }
-    await sleep(200);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(res.status === 'not-ready' ? 50 : 100, remaining));
   }
   throw new SdkError('TIMEOUT',
-    `The bundled Cteno daemon did not answer within ${options.startTimeoutMs ?? 60_000}ms. Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
+    `The bundled Cteno daemon did not become ready within ${startTimeoutMs}ms (last state: ${lastReason}). Log: ${layout.logFile}\n${startupLog(layout.logFile, logStart)}`);
 }
 
 /** Ask the SDK's daemon for `home` to exit. Resolves false when none was running. */
@@ -472,7 +703,7 @@ export async function stopDaemon(options: { home?: string; timeoutMs?: number } 
   const locks = [join(layout.hostRoot, 'host.lock'), join(layout.dataDir, 'host.owner.lock')];
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   while (Date.now() < deadline) {
-    if (!(await answers(layout.endpoint, 500)) && !locks.some(lockHeld)) return true;
+    if (!(await socketAnswers(layout.endpoint, 500)) && !locks.some(lockHeld)) return true;
     await sleep(200);
   }
   throw new SdkError('TIMEOUT', `The SDK daemon at ${layout.endpoint} did not stop`);

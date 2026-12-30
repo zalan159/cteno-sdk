@@ -380,22 +380,32 @@ class CtenoSession:
     # -- lifecycle ---------------------------------------------------------
     @classmethod
     async def open(cls, socket_path: Optional[str] = None, timeout: float = 10.0,
-                   home: Optional[str] = None, daemon_env: Optional[Dict[str, str]] = None) -> "CtenoSession":
+                   home: Optional[str] = None, daemon_env: Optional[Dict[str, str]] = None,
+                   start_timeout: Optional[float] = None) -> "CtenoSession":
         """Connect to the SDK's own daemon, starting it if needed.
 
         The SDK's daemon is separate from any Cteno desktop app: its own data,
         sockets, machine id and logs; local mode; no login. ``socket_path``
         connects to a different daemon instead and is the only way to do so.
         """
-        from .daemon import ensure_daemon, DaemonError
+        from .daemon import DaemonError, ensure_daemon, wait_daemon_ready
         handle = None
         if socket_path:
             endpoint = socket_path
+            ready_timeout = start_timeout if start_timeout is not None else timeout
+            try:
+                await wait_daemon_ready(endpoint, timeout=ready_timeout)
+            except DaemonError as exc:
+                raise SdkError(exc.code, str(exc)) from exc
         else:
             try:
-                handle = await ensure_daemon(home, env=daemon_env)
+                handle = await ensure_daemon(
+                    home,
+                    start_timeout=60.0 if start_timeout is None else start_timeout,
+                    env=daemon_env,
+                )
             except DaemonError as exc:
-                raise SdkError("TRANSPORT", str(exc)) from exc
+                raise SdkError(exc.code, str(exc)) from exc
             endpoint = handle.layout.endpoint
         transport = None
         try:
@@ -409,6 +419,10 @@ class CtenoSession:
             session = cls(transport, machine_id, endpoint)
             session.daemon = handle
             return session
+        except SdkError:
+            if transport:
+                transport.close()
+            raise
         except Exception as exc:  # noqa: BLE001
             if transport:
                 transport.close()

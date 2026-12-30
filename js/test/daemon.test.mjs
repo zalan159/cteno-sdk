@@ -180,3 +180,457 @@ test('single-user daemon environment carries no tenancy variable', () => {
   const env = daemon.daemonEnvironment(layout, binary, { CTENO_TENANCY: 'multi-user', PATH: '/usr/bin' });
   assert.equal(env.CTENO_TENANCY, undefined, 'an inherited CTENO_TENANCY never turns a desktop daemon multi-user');
 });
+
+async function startReadinessServer(socketPath, state) {
+  const { createServer } = await import('node:net');
+  const { mkdirSync } = await import('node:fs');
+  const { dirname } = await import('node:path');
+  mkdirSync(dirname(socketPath), { recursive: true });
+  const connections = new Set();
+  const machineId = state.machineId ?? 'cteno-test-machine';
+  const server = createServer(socket => {
+    connections.add(socket);
+    socket.on('close', () => connections.delete(socket));
+    let buffer = '';
+    socket.on('data', chunk => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line);
+        const reply = payload => socket.write(JSON.stringify({ requestId: req.requestId, ...payload }) + '\n');
+        const method = req.method;
+        if (method === 'list-local-rpc-methods') {
+          reply({ result: { machineId, methods: state.methods } });
+        } else if (method === '__rpc.hello') {
+          reply({ result: { daemon_version: state.version ?? '2.15.1' } });
+        } else if (method === 'ping' || method === `${machineId}:ping`) {
+          const pong = typeof state.ping === 'function' ? state.ping() : state.ping;
+          reply({ result: pong });
+          state.onPing?.();
+        } else if (method === 'list_available_vendors' || method === `${machineId}:list_available_vendors`) {
+          const res = typeof state.vendors === 'function' ? state.vendors() : state.vendors;
+          if (res?.error) reply({ error: res.error });
+          else reply({ result: res ?? { vendors: [{ name: 'cteno', available: true }] } });
+          state.onVendors?.();
+        } else {
+          reply({ error: `Unknown method: ${method}` });
+        }
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
+  return {
+    async close() {
+      for (const s of connections) s.destroy();
+      await new Promise(resolve => server.close(() => resolve()));
+    },
+  };
+}
+
+test('ensureDaemon waits on spawn until ping.bootComplete and list_available_vendors succeed @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, rmSync } = await import('node:fs');
+  const { createServer } = await import('node:net');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'sdkr-'));
+  const home = join(dir, 'h');
+  const ctlPath = join(dir, 'ctl.sock');
+  const scriptPath = join(dir, 'fake-daemon.mjs');
+  const wrapperPath = join(dir, 'cteno-host-cli');
+
+  writeFileSync(scriptPath, `
+import { createServer, createConnection } from 'node:net';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+const hostRoot = process.env.CTENO_HOST_ROOT;
+const sockPath = join(hostRoot, 'host.host.sock');
+mkdirSync(hostRoot, { recursive: true });
+const state = { bootComplete: false, startupSucceeded: false, vendorsReady: false };
+const ctl = createConnection(process.env.FAKE_CTL_SOCK);
+let ctlBuf = '';
+ctl.on('data', chunk => {
+  ctlBuf += chunk;
+  let i;
+  while ((i = ctlBuf.indexOf('\\n')) >= 0) {
+    const cmd = ctlBuf.slice(0, i).trim();
+    ctlBuf = ctlBuf.slice(i + 1);
+    if (cmd === 'boot_complete') { state.bootComplete = true; state.startupSucceeded = true; }
+    if (cmd === 'vendors_ready') { state.vendorsReady = true; }
+    if (cmd === 'exit') process.exit(0);
+  }
+});
+const machineId = 'cteno-spawn-test';
+const server = createServer(socket => {
+  let buf = '';
+  socket.on('data', chunk => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf('\\n')) >= 0) {
+      const req = JSON.parse(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+      const reply = p => socket.write(JSON.stringify({ requestId: req.requestId, ...p }) + '\\n');
+      if (req.method === 'list-local-rpc-methods') {
+        reply({ result: { machineId, methods: ['ping', machineId + ':ping', machineId + ':list_available_vendors', machineId + ':create-thread'] } });
+      } else if (req.method === '__rpc.hello') {
+        reply({ result: { daemon_version: '2.15.1' } });
+      } else if (req.method === 'ping' || req.method === machineId + ':ping') {
+        reply({ result: { ok: true, pid: process.pid, version: '2.15.1', bootComplete: state.bootComplete, ending: false, startupSucceeded: state.startupSucceeded } });
+        if (!state.bootComplete) ctl.write('ping_booting\\n');
+      } else if (req.method === 'list_available_vendors' || req.method === machineId + ':list_available_vendors') {
+        if (!state.vendorsReady) {
+          reply({ error: 'ExecutorRegistry not installed' });
+          ctl.write('vendors_not_ready\\n');
+        } else {
+          reply({ result: { vendors: [{ name: 'cteno', available: true }] } });
+        }
+      } else {
+        reply({ error: 'Unknown method: ' + req.method });
+      }
+    }
+  });
+});
+server.listen(sockPath);
+`);
+  writeFileSync(wrapperPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`);
+  chmodSync(wrapperPath, 0o755);
+
+  let childCtl = null;
+  let onEvent = null;
+  const events = [];
+  const ctlServer = createServer(sock => {
+    childCtl = sock;
+    let buf = '';
+    sock.on('data', chunk => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const ev = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (ev) { events.push(ev); onEvent?.(); }
+      }
+    });
+  });
+  await new Promise(resolve => ctlServer.listen(ctlPath, resolve));
+  const waitForEvent = (name, earlyPromise) => new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (fn, arg) => { if (!done) { done = true; onEvent = null; clearTimeout(timer); fn(arg); } };
+    const check = () => { if (events.includes(name)) finish(resolve); };
+    const timer = setTimeout(() => finish(reject, new Error(`timed out waiting for child event ${name}; seen: ${events.join(',')}`)), 5000);
+    earlyPromise?.then(
+      () => finish(reject, new Error(`ensureDaemon resolved before child event ${name}; seen: ${events.join(',')}`)),
+      err => finish(reject, err),
+    );
+    onEvent = check;
+    check();
+  });
+
+  const saved = process.env.CTENO_SDK_DAEMON_PATH;
+  process.env.CTENO_SDK_DAEMON_PATH = wrapperPath;
+  let childPid = null;
+  try {
+    let settled = false;
+    const ensuring = daemon.ensureDaemon({ home, startTimeoutMs: 10_000, env: { FAKE_CTL_SOCK: ctlPath } })
+      .then(h => { settled = true; return h; });
+    await waitForEvent('ping_booting', ensuring);
+    assert.equal(settled, false, 'ensureDaemon must not resolve while ping.bootComplete is false');
+    childCtl.write('boot_complete\n');
+
+    await waitForEvent('vendors_not_ready', ensuring);
+    assert.equal(settled, false, 'ensureDaemon must not resolve while list_available_vendors fails');
+    childCtl.write('vendors_ready\n');
+
+    const handle = await ensuring;
+    childPid = handle.pid;
+    assert.equal(handle.started, true);
+    assert.ok(handle.pid && handle.pid > 0);
+  } finally {
+    if (saved === undefined) delete process.env.CTENO_SDK_DAEMON_PATH; else process.env.CTENO_SDK_DAEMON_PATH = saved;
+    try { childCtl?.write('exit\n'); } catch { /* ignore */ }
+    if (childPid) { try { process.kill(childPid, 'SIGTERM'); } catch { /* ignore */ } }
+    childCtl?.destroy();
+    await new Promise(resolve => ctlServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureDaemon waits when attaching to an already-running booting daemon (started: false) @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'sdka-'));
+  const home = join(dir, 'h');
+  const layout = daemon.instanceLayout(home);
+  const machineId = 'cteno-attach-test';
+  let settled = false;
+  let bootComplete = false;
+  let vendorsReady = false;
+  let sawBootingPing = false;
+  let sawNotReadyVendors = false;
+
+  const srv = await startReadinessServer(layout.endpoint, {
+    machineId,
+    methods: ['ping', `${machineId}:ping`, `${machineId}:list_available_vendors`],
+    ping: () => ({ ok: true, pid: process.pid, version: '2.15.1', bootComplete, ending: false, startupSucceeded: bootComplete }),
+    onPing: () => {
+      if (!bootComplete) {
+        assert.equal(settled, false, 'must stay pending while ping.bootComplete=false');
+        sawBootingPing = true;
+        bootComplete = true;
+      }
+    },
+    vendors: () => (vendorsReady ? { vendors: [{ name: 'cteno', available: true }] } : { error: 'ExecutorRegistry not installed' }),
+    onVendors: () => {
+      if (!vendorsReady) {
+        assert.equal(settled, false, 'must stay pending while list_available_vendors fails');
+        sawNotReadyVendors = true;
+        vendorsReady = true;
+      }
+    },
+  });
+
+  const savedKeep = process.env.CTENO_SDK_KEEP_DAEMON;
+  process.env.CTENO_SDK_KEEP_DAEMON = '1';
+  try {
+    const handle = await daemon.ensureDaemon({ home, startTimeoutMs: 5000 }).then(h => { settled = true; return h; });
+    assert.equal(handle.started, false);
+    assert.equal(handle.version, '2.15.1');
+    assert.equal(sawBootingPing, true);
+    assert.equal(sawNotReadyVendors, true);
+  } finally {
+    if (savedKeep === undefined) delete process.env.CTENO_SDK_KEEP_DAEMON; else process.env.CTENO_SDK_KEEP_DAEMON = savedKeep;
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureDaemon fails fast when ping reports startupSucceeded=false with startupError @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'sdke-'));
+  const home = join(dir, 'h');
+  const layout = daemon.instanceLayout(home);
+  const machineId = 'cteno-fail-test';
+  const srv = await startReadinessServer(layout.endpoint, {
+    machineId,
+    methods: ['ping', `${machineId}:ping`, `${machineId}:list_available_vendors`],
+    ping: () => ({ ok: true, pid: process.pid, version: '2.15.1', bootComplete: true, ending: false, startupSucceeded: false, startupError: 'profile store corrupt' }),
+    vendors: () => ({ error: 'ExecutorRegistry not installed' }),
+  });
+
+  const savedKeep = process.env.CTENO_SDK_KEEP_DAEMON;
+  process.env.CTENO_SDK_KEEP_DAEMON = '1';
+  const t0 = Date.now();
+  try {
+    await assert.rejects(daemon.ensureDaemon({ home, startTimeoutMs: 20_000 }), error => {
+      assert.equal(error.code, 'TRANSPORT');
+      assert.match(error.message, /profile store corrupt/);
+      return true;
+    });
+    assert.ok(Date.now() - t0 < 5000, 'must fail fast without waiting out startTimeoutMs');
+  } finally {
+    if (savedKeep === undefined) delete process.env.CTENO_SDK_KEEP_DAEMON; else process.env.CTENO_SDK_KEEP_DAEMON = savedKeep;
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureDaemon does not attach to an ending daemon and spawns a fresh one once it exits @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'sdkx-'));
+  const home = join(dir, 'h');
+  const layout = daemon.instanceLayout(home);
+  const machineId = 'cteno-ending-test';
+  let settled = false;
+  let endingClosed = false;
+
+  const scriptPath = join(dir, 'ready-daemon.mjs');
+  const wrapperPath = join(dir, 'cteno-host-cli');
+  writeFileSync(scriptPath, `
+import { createServer } from 'node:net';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+const hostRoot = process.env.CTENO_HOST_ROOT;
+mkdirSync(hostRoot, { recursive: true });
+const m = 'cteno-replacement';
+const server = createServer(socket => {
+  let buf = '';
+  socket.on('data', chunk => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf('\\n')) >= 0) {
+      const req = JSON.parse(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+      const reply = p => socket.write(JSON.stringify({ requestId: req.requestId, ...p }) + '\\n');
+      if (req.method === 'list-local-rpc-methods') reply({ result: { machineId: m, methods: ['ping', m + ':list_available_vendors'] } });
+      else if (req.method === '__rpc.hello') reply({ result: { daemon_version: '2.15.1' } });
+      else if (req.method === 'ping') reply({ result: { ok: true, pid: process.pid, version: '2.15.1', bootComplete: true, ending: false, startupSucceeded: true } });
+      else if (req.method === m + ':list_available_vendors') reply({ result: { vendors: [{ name: 'cteno', available: true }] } });
+      else if (req.method === '__rpc.shutdown') { reply({ result: { ok: true } }); setImmediate(() => process.exit(0)); }
+      else reply({ error: 'Unknown method: ' + req.method });
+    }
+  });
+});
+server.listen(join(hostRoot, 'host.host.sock'));
+`);
+  writeFileSync(wrapperPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`);
+  chmodSync(wrapperPath, 0o755);
+
+  const endingSrv = await startReadinessServer(layout.endpoint, {
+    machineId,
+    methods: ['ping', `${machineId}:list_available_vendors`],
+    ping: () => ({ ok: true, pid: process.pid, version: '2.15.1', bootComplete: true, ending: true, startupSucceeded: true }),
+    onPing: () => {
+      if (!endingClosed) {
+        assert.equal(settled, false, 'must not attach while ping.ending=true');
+        endingClosed = true;
+        void endingSrv.close().then(() => rmSync(layout.endpoint, { force: true }));
+      }
+    },
+    vendors: () => ({ vendors: [{ name: 'cteno', available: true }] }),
+  });
+
+  const savedBin = process.env.CTENO_SDK_DAEMON_PATH;
+  const savedKeep = process.env.CTENO_SDK_KEEP_DAEMON;
+  process.env.CTENO_SDK_DAEMON_PATH = wrapperPath;
+  process.env.CTENO_SDK_KEEP_DAEMON = '1';
+  let childPid = null;
+  try {
+    const handle = await daemon.ensureDaemon({ home, startTimeoutMs: 10_000 }).then(h => { settled = true; return h; });
+    childPid = handle.pid;
+    assert.equal(endingClosed, true);
+    assert.equal(handle.started, true, 'must spawn a replacement daemon after ending daemon exits');
+  } finally {
+    if (savedBin === undefined) delete process.env.CTENO_SDK_DAEMON_PATH; else process.env.CTENO_SDK_DAEMON_PATH = savedBin;
+    if (savedKeep === undefined) delete process.env.CTENO_SDK_KEEP_DAEMON; else process.env.CTENO_SDK_KEEP_DAEMON = savedKeep;
+    if (childPid) { try { process.kill(childPid, 'SIGTERM'); } catch { /* ignore */ } }
+    await endingSrv.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureDaemon timeout message states the exact pending readiness condition @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const savedKeep = process.env.CTENO_SDK_KEEP_DAEMON;
+  process.env.CTENO_SDK_KEEP_DAEMON = '1';
+  const cases = [
+    {
+      name: 'bootComplete=false',
+      ping: { ok: true, pid: 1, version: '2.15.1', bootComplete: false, ending: false, startupSucceeded: false },
+      vendors: { error: 'ExecutorRegistry not installed' },
+      expect: /ping\.bootComplete=false/,
+    },
+    {
+      name: 'ending=true',
+      ping: { ok: true, pid: 1, version: '2.15.1', bootComplete: true, ending: true, startupSucceeded: true },
+      vendors: { vendors: [] },
+      expect: /ping\.ending=true/,
+    },
+    {
+      name: 'list_available_vendors error',
+      ping: { ok: true, pid: 1, version: '2.15.1', bootComplete: true, ending: false, startupSucceeded: true },
+      vendors: { error: 'ExecutorRegistry not installed' },
+      expect: /list_available_vendors.*ExecutorRegistry not installed/,
+    },
+  ];
+  try {
+    for (const c of cases) {
+      const dir = mkdtempSync(join(tmpdir(), 'sdkt-'));
+      const home = join(dir, 'h');
+      const layout = daemon.instanceLayout(home);
+      const srv = await startReadinessServer(layout.endpoint, {
+        machineId: 'm1',
+        methods: ['ping', 'm1:list_available_vendors'],
+        ping: c.ping,
+        vendors: c.vendors,
+      });
+      try {
+        await assert.rejects(daemon.ensureDaemon({ home, startTimeoutMs: 250 }), error => {
+          assert.equal(error.code, 'TIMEOUT', c.name);
+          assert.match(error.message, c.expect, c.name);
+          return true;
+        });
+      } finally {
+        await srv.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (savedKeep === undefined) delete process.env.CTENO_SDK_KEEP_DAEMON; else process.env.CTENO_SDK_KEEP_DAEMON = savedKeep;
+  }
+});
+
+test('ensureDaemon stays backwards-compatible with legacy daemons lacking ping/vendors or bootComplete @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const savedKeep = process.env.CTENO_SDK_KEEP_DAEMON;
+  process.env.CTENO_SDK_KEEP_DAEMON = '1';
+  try {
+    for (const cfg of [
+      { methods: [], ping: null },
+      { methods: ['ping'], ping: { ok: true } },
+    ]) {
+      const dir = mkdtempSync(join(tmpdir(), 'sdkl-'));
+      const home = join(dir, 'h');
+      const layout = daemon.instanceLayout(home);
+      const srv = await startReadinessServer(layout.endpoint, {
+        machineId: 'm-legacy',
+        methods: cfg.methods,
+        ping: cfg.ping,
+      });
+      try {
+        const handle = await daemon.ensureDaemon({ home, startTimeoutMs: 2000 });
+        assert.equal(handle.started, false);
+      } finally {
+        await srv.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (savedKeep === undefined) delete process.env.CTENO_SDK_KEEP_DAEMON; else process.env.CTENO_SDK_KEEP_DAEMON = savedKeep;
+  }
+});
+
+test('ensureDaemon lock-race loser waits for booting winner and reports TIMEOUT with pending state on deadline @os-unix', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'sdkw-'));
+  const home = join(dir, 'h');
+  const layout = daemon.instanceLayout(home);
+  const loserBin = join(dir, 'cteno-host-cli');
+  const signalFile = join(dir, 'loser-ran');
+  // Loser exits immediately, signaling the test to start the booting winner.
+  writeFileSync(loserBin, `#!/bin/sh\necho 1 > ${JSON.stringify(signalFile)}\nexit 0\n`);
+  chmodSync(loserBin, 0o755);
+
+  const savedBin = process.env.CTENO_SDK_DAEMON_PATH;
+  process.env.CTENO_SDK_DAEMON_PATH = loserBin;
+  let winnerSrv = null;
+  try {
+    // Wait until the loser has run (nothing listening yet when ensureDaemon starts),
+    // then bind the booting winner that never finishes bootComplete before deadline.
+    const { existsSync } = await import('node:fs');
+    const ensuring = daemon.ensureDaemon({ home, startTimeoutMs: 400 });
+    while (!existsSync(signalFile)) await new Promise(r => setImmediate(r));
+    winnerSrv = await startReadinessServer(layout.endpoint, {
+      machineId: 'm-win',
+      methods: ['ping', 'm-win:list_available_vendors'],
+      ping: { ok: true, pid: process.pid, version: '2.15.1', bootComplete: false, ending: false, startupSucceeded: false },
+      vendors: { error: 'ExecutorRegistry not installed' },
+    });
+    await assert.rejects(ensuring, error => {
+      assert.equal(error.code, 'TIMEOUT', `expected TIMEOUT (not TRANSPORT exited), got ${error.code}: ${error.message}`);
+      assert.match(error.message, /ping\.bootComplete=false/);
+      return true;
+    });
+  } finally {
+    if (savedBin === undefined) delete process.env.CTENO_SDK_DAEMON_PATH; else process.env.CTENO_SDK_DAEMON_PATH = savedBin;
+    await winnerSrv?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
