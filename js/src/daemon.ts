@@ -686,25 +686,37 @@ export async function ensureDaemon(options: DaemonOptions = {}): Promise<DaemonH
 /** Ask the SDK's daemon for `home` to exit. Resolves false when none was running. */
 export async function stopDaemon(options: { home?: string; timeoutMs?: number } = {}): Promise<boolean> {
   const layout = instanceLayout(options.home);
-  let transport;
-  try {
-    transport = await connectNodeIpc(layout.endpoint, { timeoutMs: 1500 });
-  } catch {
-    return false;
-  }
-  try {
-    await transport.request('__rpc.shutdown', { reason: 'cteno-sdk stopDaemon' }, { timeoutMs: 5000 });
-  } catch { /* The daemon may close the connection as it exits. */ } finally {
-    transport.close();
-  }
+  const owner = join(layout.dataDir, 'host.owner.lock');
+  // `.next`: during an account switch the locks are free, but the daemon comes back.
+  const locks = [join(layout.hostRoot, 'host.lock'), owner, `${owner}.next`];
+  const ask = async (): Promise<boolean> => {
+    let transport;
+    try {
+      transport = await connectNodeIpc(layout.endpoint, { timeoutMs: 1500 });
+    } catch {
+      return false;
+    }
+    try {
+      await transport.request('__rpc.shutdown', { reason: 'cteno-sdk stopDaemon' }, { timeoutMs: 5000 });
+    } catch { /* The daemon may close the connection as it exits. */ } finally {
+      transport.close();
+    }
+    return true;
+  };
+  if (!(await ask()) && !locks.some(lockHeld)) return false;
   // Stopped means the PROCESS is gone, not just the socket: after closing the
   // socket the daemon still drains subprocesses while holding its host lock,
   // and a daemon started in that window would lose the lock and exit.
-  const locks = [join(layout.hostRoot, 'host.lock'), join(layout.dataDir, 'host.owner.lock')];
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+  let asked = Date.now();
   while (Date.now() < deadline) {
     if (!(await socketAnswers(layout.endpoint, 500)) && !locks.some(lockHeld)) return true;
     await sleep(200);
+    // The request can have met a daemon that was just handing over to its next self.
+    if (Date.now() - asked >= 1000) {
+      await ask();
+      asked = Date.now();
+    }
   }
   throw new SdkError('TIMEOUT', `The SDK daemon at ${layout.endpoint} did not stop`);
 }

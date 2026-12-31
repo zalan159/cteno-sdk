@@ -114,6 +114,17 @@ class DaemonTests(unittest.TestCase):
         lock.write_text("junk")
         self.assertFalse(daemon.lock_held(lock))
 
+    def test_stop_does_not_miss_a_daemon_that_hands_over(self):
+        import asyncio
+        import tempfile
+        home = tempfile.mkdtemp()
+        layout = daemon.instance_layout(home)
+        self.assertFalse(asyncio.run(daemon.stop_daemon(home, timeout=0.3)))
+        layout.data_dir.mkdir(parents=True, exist_ok=True)
+        (layout.data_dir / "host.owner.lock.next").write_text("%d 1\n" % os.getpid())
+        with self.assertRaises(daemon.DaemonError):
+            asyncio.run(daemon.stop_daemon(home, timeout=0.3))
+
 
 class _ControlledFakeDaemon:
     """In-process Unix-socket fake daemon with threading.Event readiness gates."""

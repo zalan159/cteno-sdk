@@ -594,24 +594,37 @@ async def stop_daemon(home: Optional[os.PathLike] = None, timeout: float = 30.0)
     """Ask the SDK's daemon for ``home`` to exit. False when none was running."""
     from .client import _open_endpoint
     layout = instance_layout(home)
-    try:
-        transport = await _open_endpoint(layout.endpoint, 1.5)
-    except Exception:  # noqa: BLE001
+
+    async def ask() -> bool:
+        try:
+            transport = await _open_endpoint(layout.endpoint, 1.5)
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            await transport.request("__rpc.shutdown", {"reason": "cteno-sdk stop_daemon"}, 5)
+        except Exception:  # noqa: BLE001 — it may close the connection as it exits
+            pass
+        finally:
+            transport.close()
+        return True
+
+    # `.next`: during an account switch the locks are free, but the daemon comes back.
+    locks = (layout.host_root / "host.lock", layout.data_dir / "host.owner.lock",
+             layout.data_dir / "host.owner.lock.next")
+    if not await ask() and not any(lock_held(l) for l in locks):
         return False
-    try:
-        await transport.request("__rpc.shutdown", {"reason": "cteno-sdk stop_daemon"}, 5)
-    except Exception:  # noqa: BLE001 — it may close the connection as it exits
-        pass
-    finally:
-        transport.close()
     # Stopped means the process is gone, not just the socket: the daemon keeps
     # its host lock while draining subprocesses after closing the socket.
-    locks = (layout.host_root / "host.lock", layout.data_dir / "host.owner.lock")
     deadline = time.monotonic() + timeout
+    asked = time.monotonic()
     while time.monotonic() < deadline:
         if not await _socket_alive(layout.endpoint, 0.5) and not any(lock_held(l) for l in locks):
             return True
         await asyncio.sleep(0.2)
+        # The request can have met a daemon that was just handing over to its next self.
+        if time.monotonic() - asked >= 1:
+            await ask()
+            asked = time.monotonic()
     raise DaemonError("The SDK daemon at %s did not stop" % layout.endpoint)
 
 
@@ -619,8 +632,8 @@ def lock_held(lock_path: Path) -> bool:
     """Is ``host.lock`` held by a live process? A stale file (dead pid) is not held."""
     _reap_spawned()
     try:
-        pid = int(lock_path.read_text().strip())
-    except (OSError, ValueError):
+        pid = int(lock_path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
         return False
     if pid <= 0:
         return False

@@ -7,6 +7,14 @@ the version of the Cteno daemon it bundles; see the compatibility table in the R
 
 ## [Unreleased]
 
+## [2.15.3] - 2027-01-01
+
+Bundles the Cteno 2.15.3 daemon.
+
+### Fixed
+- `stopDaemon()` / `stop_daemon()` no longer loses a stop request that meets a daemon restarting itself
+  during an account switch: it asks again and returns only once the daemon is gone.
+
 ## [2.15.2] - 2026-12-31
 
 Bundles the Cteno 2.15.2 daemon.

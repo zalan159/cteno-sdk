@@ -60,6 +60,19 @@ test('daemon environment strips everything a Cteno app could leak', () => {
   assert.equal(withExtra.CTENO_HAPPY_SERVER_URL, 'https://mine');
 });
 
+test('stopDaemon does not miss a daemon that is handing over to its next self @os-all', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const home = mkdtempSync(join(tmpdir(), 'sdk-'));
+  try {
+    assert.equal(await daemon.stopDaemon({ home, timeoutMs: 300 }), false);
+    const { dataDir } = daemon.instanceLayout(home);
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'host.owner.lock.next'), `${process.pid} 1\n`);
+    await assert.rejects(daemon.stopDaemon({ home, timeoutMs: 300 }), { code: 'TIMEOUT' });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test('pipe name matches the Rust daemon test vectors', () => {
   assert.equal(daemon.isolatedPipeName(''), '\\\\.\\pipe\\cteno-sdk-cbf29ce484222325');
   assert.equal(daemon.isolatedPipeName('a'), '\\\\.\\pipe\\cteno-sdk-af63dc4c8601ec8c');
