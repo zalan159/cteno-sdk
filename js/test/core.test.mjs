@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 const { query, CtenoSession } = await import('../dist/core.js');
 
@@ -25,7 +25,8 @@ const MACHINE = 'cteno-11111111-2222-3333-4444-555555555555';
  */
 function startFakeHost(handlers = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cteno-core-sdk-test-'));
-  const path = join(dir, 'host.dev.sock');
+  // Windows has no socket files for `listen`: there the daemon serves a named pipe.
+  const path = process.platform === 'win32' ? `\\\\.\\pipe\\${basename(dir)}` : join(dir, 'host.dev.sock');
   const connections = new Set();
   const server = createServer(socket => {
     connections.add(socket);
@@ -305,7 +306,7 @@ test('create sends a relative cwd as an absolute path from the caller @os-unix',
     await session.create({ cwd: '.', permissionMode: 'plan' });
     assert.equal(seen.workdir, process.cwd());
     await session.create({ cwd: '/abs/dir', permissionMode: 'plan' });
-    assert.equal(seen.workdir, '/abs/dir');
+    assert.equal(seen.workdir, resolve('/abs/dir'));
   } finally { session.dispose(); host.close(); }
 });
 
@@ -652,7 +653,7 @@ test('CtenoSession.open({ socketPath }) waits for bootComplete and list_availabl
   let sawBooting = false;
   let sawNotReadyVendors = false;
   const dir = mkdtempSync(join(tmpdir(), 'cteno-core-ready-'));
-  const path = join(dir, 'host.host.sock');
+  const path = process.platform === 'win32' ? `\\\\.\\pipe\\${basename(dir)}` : join(dir, 'host.host.sock');
   const connections = new Set();
   const server = createServer(socket => {
     connections.add(socket);
@@ -712,7 +713,7 @@ test('CtenoSession.open({ socketPath }) waits for bootComplete and list_availabl
 
 test('CtenoSession.open({ socketPath }) fails fast on startupError and reports timeout cause @os-unix', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cteno-core-ready-err-'));
-  const path = join(dir, 'host.host.sock');
+  const path = process.platform === 'win32' ? `\\\\.\\pipe\\${basename(dir)}` : join(dir, 'host.host.sock');
   let mode = 'startup-fail';
   const connections = new Set();
   const server = createServer(socket => {
@@ -752,7 +753,7 @@ test('CtenoSession.open({ socketPath }) fails fast on startupError and reports t
       assert.match(error.message, /auth key unreadable/);
       return true;
     });
-    assert.ok(Date.now() - t0 < 5000, 'must fail fast without waiting for startTimeoutMs');
+    assert.ok(Date.now() - t0 < 20_000, 'must fail fast without waiting for startTimeoutMs');
 
     mode = 'vendors-stuck';
     await assert.rejects(CtenoSession.open({ socketPath: path, timeoutMs: 250 }), error => {

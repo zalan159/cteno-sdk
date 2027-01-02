@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:net';
+import { promisify } from 'node:util';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,6 +63,32 @@ test('newline IPC: framing, correlation, explicit subscription, unicode, errors,
     await assert.rejects(closed, { code: 'CLOSED' });
   } finally {
     transport?.close(); for (const socket of connections) socket.destroy();
+    await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true });
+  }
+});
+test('many connections one after another send nothing of their own, and a process that made one can end @os-all', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sdk-many-'));
+  const path = process.platform === 'win32' ? `\\\\.\\pipe\\cteno-sdk-many-${process.pid}` : join(dir, 'host.sock');
+  let bytes = 0; const connections = new Set();
+  const server = createServer(socket => {
+    connections.add(socket); socket.on('close', () => connections.delete(socket)); socket.on('error', () => {});
+    socket.on('data', data => { bytes += data.length; });
+  });
+  await new Promise(resolve => server.listen(path, resolve));
+  try {
+    for (let i = 0; i < 5; i++) (await connectNodeIpc(path)).close();
+    for (const transport of await Promise.all([1, 2, 3].map(() => connectNodeIpc(path)))) transport.close();
+    assert.equal(bytes, 0);
+    // Whatever checks the connection must not keep the program alive.
+    const script = `const { connectNodeIpc } = await import(${JSON.stringify(new URL('../dist/node.js', import.meta.url).href)}); (await connectNodeIpc(process.argv[1])).close(); console.log('closed');`;
+    // The second time with a bundled program that does not know the question, as an older one does not.
+    for (const env of [process.env, { ...process.env, CTENO_SDK_DAEMON_PATH: process.execPath }]) {
+      const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, path], { env, timeout: 50_000 });
+      assert.equal(stdout.trim(), 'closed');
+    }
+    assert.equal(bytes, 0);
+  } finally {
+    for (const socket of connections) socket.destroy();
     await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true });
   }
 });

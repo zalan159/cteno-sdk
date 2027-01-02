@@ -72,8 +72,8 @@ class DaemonTests(unittest.TestCase):
             "CTENO_HAPPY_SERVER_URL": "https://cloud", "EXPO_PUBLIC_CTENO_X": "1",
             "SECRET_VAULT_DIR": "/v", "FNOX_AGE_KEY": "k"})
         self.assertEqual(env["HOME"], "/h")
-        self.assertTrue(env["PATH"].startswith("/x/bin"))
-        self.assertEqual(env["CTENO_ISOLATED_ROOT"], "/tmp/r")
+        self.assertTrue(env["PATH"].startswith(str(Path("/x/bin"))))
+        self.assertEqual(env["CTENO_ISOLATED_ROOT"], str(Path("/tmp/r")))
         self.assertEqual(env["CTENO_APP_DATA_DIR"], str(layout.data_dir))
         self.assertEqual(env["CTENO_ENV"], "host")
         for k in ("CTENO_HAPPY_SERVER_URL", "cteno_env", "EXPO_PUBLIC_CTENO_X", "SECRET_VAULT_DIR", "FNOX_AGE_KEY"):

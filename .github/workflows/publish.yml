@@ -16,8 +16,11 @@ name: Publish
 # js/package.json `cteno.platforms` are packed, tested and published.
 #
 # Prerequisites (one-time):
-#   - npm:  repository secret NPM_TOKEN (publish rights on @cteno). The npm job
-#           fails fast with a clear message until it exists.
+#   - npm:  a trusted publisher on EACH package (@cteno/sdk and every platform
+#           package): GitHub Actions, zalan159/cteno-sdk, workflow `publish.yml`,
+#           no environment, `npm publish` allowed. npm drops a new one that has
+#           not published within 2 days. Until it works, the repository secret
+#           NPM_TOKEN (publish rights on @cteno) is used as the fallback.
 #   - PyPI: either trusted publishing bound to this repository, workflow
 #           `publish.yml`, environment `pypi` (do not rename either), or a
 #           repository secret PYPI_API_TOKEN scoped to the cteno-sdk project
@@ -187,15 +190,20 @@ jobs:
             if npm view "$name@$v" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
               echo "skip $name@$v (already on npm)"; continue
             fi
-            if npm publish "$f" --provenance --access public --registry https://registry.npmjs.org; then
+            logs="$RUNNER_TEMP/npm-oidc-logs/$(basename "$f")"
+            if NPM_CONFIG_LOGS_DIR="$logs" npm publish "$f" --provenance --access public --registry https://registry.npmjs.org; then
+              echo "published $name@$v with trusted publishing"
               continue
             fi
+            # npm reports a refused OIDC exchange only as ENEEDAUTH; the registry's
+            # reason is in its debug log.
+            reason=$(grep -rhoE 'oidc (Fail|Skipp).*' "$logs" 2>/dev/null | tail -n 1 || true)
             # An upload can succeed despite a lost response; never blindly republish.
             if npm view "$name@$v" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
               continue
             fi
-            [ -n "$NPM_TOKEN_FALLBACK" ] || { echo "::error::OIDC failed; no fallback token configured"; exit 1; }
-            echo "::warning::OIDC unavailable for $name; using NPM_TOKEN fallback"
+            [ -n "$NPM_TOKEN_FALLBACK" ] || { echo "::error::OIDC failed for $name (${reason:-no oidc line in the npm log}); no fallback token configured"; exit 1; }
+            echo "::warning::OIDC unavailable for $name (${reason:-no oidc line in the npm log}); using NPM_TOKEN fallback"
             auth="$RUNNER_TEMP/npm-fallback.npmrc"
             trap 'rm -f "$auth"' EXIT
             umask 077

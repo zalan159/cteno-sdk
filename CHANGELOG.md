@@ -7,6 +7,16 @@ the version of the Cteno daemon it bundles; see the compatibility table in the R
 
 ## [Unreleased]
 
+## [2.16.0] - 2027-01-02
+
+Bundles the Cteno 2.16.0 daemon.
+
+### Fixed
+- Windows: before sending anything, the Node.js and Python clients check that the daemon's named pipe is served by
+  your own account, and refuse with a `TRANSPORT` error when it is not. Another account on the computer could take
+  the name while the daemon was down. In Node.js one helper process, the bundled daemon program or else Windows
+  PowerShell, checks every connection of the process and ends after a minute without one.
+
 ## [2.15.3] - 2027-01-01
 
 Bundles the Cteno 2.15.3 daemon.

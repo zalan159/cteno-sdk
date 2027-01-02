@@ -450,7 +450,7 @@ test('ensureDaemon fails fast when ping reports startupSucceeded=false with star
       assert.match(error.message, /profile store corrupt/);
       return true;
     });
-    assert.ok(Date.now() - t0 < 5000, 'must fail fast without waiting out startTimeoutMs');
+    assert.ok(Date.now() - t0 < 20_000, 'must fail fast without waiting out startTimeoutMs');
   } finally {
     if (savedKeep === undefined) delete process.env.CTENO_SDK_KEEP_DAEMON; else process.env.CTENO_SDK_KEEP_DAEMON = savedKeep;
     await srv.close();

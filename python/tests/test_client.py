@@ -16,11 +16,20 @@ class FakeHost:
     def __init__(self, handlers):
         self.handlers = handlers
         self.dir = tempfile.mkdtemp(prefix="cteno-py-sdk-")
-        self.path = os.path.join(self.dir, "host.dev.sock")
+        self.path = ("\\\\.\\pipe\\" + os.path.basename(self.dir) if sys.platform == "win32"
+                     else os.path.join(self.dir, "host.dev.sock"))
         self.writers = []
 
     async def start(self):
-        self.server = await asyncio.start_unix_server(self._serve, path=self.path)
+        if sys.platform == "win32":
+            loop = asyncio.get_running_loop()
+
+            def protocol():
+                reader = asyncio.StreamReader()
+                return asyncio.StreamReaderProtocol(reader, self._serve)
+            [self.server] = await loop.start_serving_pipe(protocol, self.path)
+        else:
+            self.server = await asyncio.start_unix_server(self._serve, path=self.path)
         return self
 
     async def _serve(self, reader, writer):
@@ -320,6 +329,7 @@ class TurnFailureTest(unittest.TestCase):
         run(scenario())
 
 
+@unittest.skipIf(sys.platform == "win32", "discovery looks for Unix sockets")
 class DiscoveryTest(unittest.TestCase):
     """The daemon publishes host[.<tag>].sock; headless serve uses host.host.sock."""
 
@@ -346,6 +356,7 @@ class DiscoveryTest(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+@unittest.skipIf(sys.platform == "win32", "Unix socket fake daemon")
 class OpenReadinessTest(unittest.TestCase):
     """CtenoSession.open() waits for ping + list_available_vendors readiness and preserves errors."""
 

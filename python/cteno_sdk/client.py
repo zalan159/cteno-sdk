@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
+from ._pipe_owner import require_own_pipe
+
 AGENT_SPEC_CAPABILITY = "sdk-session-spec-v1"
 HOOKS_SUBSCRIBE_CAPABILITY = "hooks-subscribe-v1"
 MAX_FRAME_BYTES = 8 * 1024 * 1024
@@ -290,6 +292,11 @@ async def _open_endpoint(endpoint: str, timeout: float) -> "_Transport":
         protocol = asyncio.StreamReaderProtocol(reader)
         transport, _ = await asyncio.wait_for(
             loop.create_pipe_connection(lambda: protocol, endpoint), timeout)  # type: ignore[attr-defined]
+        try:
+            require_own_pipe(transport.get_extra_info("pipe").handle)
+        except RuntimeError as exc:
+            transport.abort()
+            raise SdkError("TRANSPORT", "%s: %s" % (endpoint, exc))
         writer = asyncio.StreamWriter(transport, protocol, reader, loop)
     else:
         reader, writer = await asyncio.wait_for(

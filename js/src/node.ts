@@ -2,8 +2,13 @@ import { createConnection, type Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { SdkError, type CallOptions, type JsonValue, type Notification, type Transport } from './index.js';
 import { Notifications, PendingCalls, object } from './internal.js';
+import { afterOwnerCheck, prepareOwnerCheck } from './pipe-owner.js';
 
-/** Explicit path only: never guesses dev/prod socket identity, launches daemon, or bypasses its auth gate. */
+/**
+ * Explicit path only: never guesses dev/prod socket identity, launches daemon, or bypasses its auth gate.
+ * On Windows it resolves only once the pipe is known to be served by this account; `timeoutMs` is for
+ * connecting, that check has its own limit.
+ */
 export function connectNodeIpc(path: string, options: CallOptions = {}): Promise<NodeIpcTransport> {
   if (!path) return Promise.reject(new TypeError('Explicit Unix socket / Windows pipe path required'));
   if (options.signal?.aborted) return Promise.reject(new SdkError('CANCELLED', 'Connection cancelled'));
@@ -11,13 +16,18 @@ export function connectNodeIpc(path: string, options: CallOptions = {}): Promise
   if (!Number.isFinite(timeout) || timeout <= 0) return Promise.reject(new TypeError('timeoutMs must be finite and positive'));
   return new Promise((resolve, reject) => {
     const socket = createConnection(path);
-    const cleanup = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', abort); socket.off('error', fail); };
+    prepareOwnerCheck();
+    let drop = () => {};
+    const cleanup = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', abort); socket.off('error', fail); drop(); };
     const fail = (error: Error) => { cleanup(); socket.destroy(); reject(error); };
     const abort = () => fail(new SdkError('CANCELLED', 'Connection cancelled'));
     const timer = setTimeout(() => fail(new SdkError('TIMEOUT', 'Connection timed out')), timeout);
     options.signal?.addEventListener('abort', abort, { once: true });
     socket.once('error', fail);
-    socket.once('connect', () => { cleanup(); resolve(new NodeIpcTransport(socket)); });
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      drop = afterOwnerCheck(socket, path, () => { cleanup(); resolve(new NodeIpcTransport(socket)); }, fail);
+    });
   });
 }
 export class NodeIpcTransport implements Transport {
